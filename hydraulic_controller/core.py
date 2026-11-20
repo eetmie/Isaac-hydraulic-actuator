@@ -188,6 +188,46 @@ class MixedModelBatch(HydraulicModelBatch):
         return v + prediction if src.target_mode == "delta_velocity" else prediction
 
 
+
+class DeadbandGate:
+    """Extra spool dead time when a valve opens from a re-centered spool or reverses through center.
+
+    A closed spool must first cross the valve's deadband (overlap) before oil flows: on the machine the joint
+    starts moving 110-130 ms after a command from closed, but only 50-90 ms after a further opening. The
+    learned actuators get the closed-to-open onset partly wrong, so ``ticks`` [count, 3, 2] holds per joint
+    and direction (-, +) how many 100 Hz ticks an opening command stays at zero. The spool counts as re-centered
+    after ``min_closed`` ticks at |u| < ``closed``; reopening the same way sooner, or an open valve, is untouched
+    (on the recordings this keeps the 10-30 s rollout error at the ungated level). All zeros is the identity.
+    """
+
+    STATE = ("wait", "sign", "closed_for")
+
+    def __init__(self, count: int, device: str, closed: float = 0.03, min_closed: int = 10):
+        self.ticks = torch.zeros(count, 3, 2, dtype=torch.long, device=device)
+        self.wait = torch.zeros(count, 3, dtype=torch.long, device=device)
+        self.sign = torch.zeros(count, 3, dtype=torch.long, device=device)   # open direction, 0 = re-centered
+        self.closed_for = torch.zeros(count, 3, dtype=torch.long, device=device)
+        self.closed, self.min_closed = closed, min_closed
+
+    def reset(self, ids: torch.Tensor) -> None:
+        self.wait[ids] = 0
+        self.sign[ids] = 0
+        self.closed_for[ids] = 0
+
+    def __call__(self, u: torch.Tensor) -> torch.Tensor:
+        closed = u.abs() < self.closed
+        sign = torch.where(u > 0, 1, -1)
+        self.closed_for = torch.where(closed, self.closed_for + 1, 0)
+        opening = ~closed & (sign != self.sign)
+        self.wait = torch.where(opening, self.wait + 1, 0)
+        need = torch.gather(self.ticks, 2, (sign > 0).long()[..., None])[..., 0]
+        opened = opening & (self.wait > need)
+        recentered = closed & (self.closed_for >= self.min_closed)
+        self.sign = torch.where(recentered, 0, torch.where(opened, sign, self.sign))
+        self.wait = torch.where(opened, 0, self.wait)
+        return torch.where(opening & ~opened, 0.0, u)
+
+
 class HydraulicPlant:
     """Authoritative learned state, shared by training, benchmark and Isaac playback.
 
@@ -241,6 +281,7 @@ class HydraulicPlant:
         self._queue = torch.zeros(count, MAX_ACTION_DELAY_STEPS + 1, 3, device=device)
         self._rows = torch.arange(count, device=device)
         self.latched = torch.zeros(count, 3, dtype=torch.int8, device=device)
+        self.deadband = DeadbandGate(count, device)   # hidden like the valve gain; identity by default
         self.invalid = torch.zeros(count, dtype=torch.bool, device=device)
         self.limit_hit = self.invalid.clone()
         self.velocity_clipped = self.invalid.clone()
@@ -256,6 +297,7 @@ class HydraulicPlant:
         self.u_cmd_history[ids] = 0
         self._queue[ids] = 0
         self.latched[ids] = 0
+        self.deadband.reset(ids)
         self.invalid[ids] = False
         self.limit_hit[ids] = False
         self.velocity_clipped[ids] = False
@@ -268,6 +310,8 @@ class HydraulicPlant:
         """
         for name in self.STATE:
             getattr(self, name)[ids] = getattr(source, name)[rows]
+        for name in DeadbandGate.STATE:
+            getattr(self.deadband, name)[ids] = getattr(source.deadband, name)[rows]
         for name in ("q_history", "v_history", "u_history", "primed"):
             getattr(self.model, name)[ids] = getattr(source.model, name)[rows]
         self.v[ids] = self._v_model[ids] * self.speed_scale[ids]
@@ -288,7 +332,7 @@ class HydraulicPlant:
         self._queue[:, 1:] = self._queue[:, :-1].clone()
         self._queue[:, 0] = self.u_cmd
         delayed = self._queue[self._rows, self.action_delay]
-        self.u.copy_((self.valve_gain * delayed + self.valve_offset).clamp(-1.0, 1.0))
+        self.u.copy_(self.deadband((self.valve_gain * delayed + self.valve_offset).clamp(-1.0, 1.0)))
         self.u_cmd_history[:, 1:] = self.u_cmd_history[:, :-1].clone()
         self.u_cmd_history[:, 0] = self.u_cmd
         model_velocity = self.model.predict(self.q, self._v_model, self.u)

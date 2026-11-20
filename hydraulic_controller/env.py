@@ -130,6 +130,11 @@ class HydraulicControlEnvCfg:
     gyro_noise_std: float = 0.005
     gyro_bias_max: float = 0.003
     sensor_delay_max_steps: int = 2
+    # Closed-to-open spool dead time (core.DeadbandGate) per actuator model, in model order (model_path, then
+    # extra_model_paths): [[boom -, +], [arm -, +], [bucket -, +]] 100 Hz ticks. Empty = off. Each episode adds
+    # a uniform integer in [-deadband_jitter_steps, +deadband_jitter_steps], floored at 0.
+    deadband_ticks: tuple = ()
+    deadband_jitter_steps: int = 0
 
     @property
     def settings(self) -> ControllerSettings:
@@ -148,6 +153,9 @@ class HydraulicControlEnv(VecEnv):
             raise ValueError(f"action_delay_max_steps must be <= {MAX_ACTION_DELAY_STEPS}")
         if cfg.lookahead_steps < 0 or cfg.lookahead_steps / cfg.policy_hz >= cfg.command_hold_s[0]:
             raise ValueError("lookahead_steps must be >= 0 and span less than the shortest command hold")
+        if cfg.deadband_ticks and (len(cfg.deadband_ticks) != 1 + len(cfg.extra_model_paths)
+                                   or torch.tensor(cfg.deadband_ticks).shape[1:] != (3, 2)):
+            raise ValueError("deadband_ticks needs one [[-, +]] * 3 table per actuator model")
         self.cfg = cfg
         self.device = cfg.device
         self.num_envs = cfg.num_envs
@@ -445,6 +453,12 @@ class HydraulicControlEnv(VecEnv):
             self.plant.action_delay[ids] = torch.randint(
                 0, cfg.action_delay_max_steps + 1, (count,), device=self.device
             )
+        if cfg.deadband_ticks:   # a plant correction, not a perturbation: only the jitter is randomization
+            table = torch.tensor(cfg.deadband_ticks, dtype=torch.long, device=self.device)
+            group = getattr(self.plant.model, "group", torch.zeros(self.num_envs, dtype=torch.long, device=self.device))
+            j = cfg.deadband_jitter_steps if cfg.randomize else 0
+            jitter = torch.randint(-j, j + 1, (count, 3, 2), device=self.device)
+            self.plant.deadband.ticks[ids] = (table[group[ids]] + jitter).clamp_min(0)
         moving = ids[:0]
         if self.motion_pool is not None:
             moving = ids[torch.rand(count, device=self.device) < cfg.motion_start_prob]
