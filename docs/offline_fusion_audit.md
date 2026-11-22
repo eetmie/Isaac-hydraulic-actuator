@@ -18,8 +18,8 @@ Its settings-file comments differ, which changes that file's hash.
 
 The later main-loop build includes sensor-loss/stuck-sensor guards. The audited
 replayer uses the November 2 main-loop source and preserves its numerical
-timing and quaternion-continuity helpers. `dataset/complete_dataset/provenance/robot_firmware_hash_comparison.json`
-records the complete hashes, including retained UF2 build images. This identifies
+timing and quaternion-continuity helpers. `robot_firmware_hash_comparison.json` in
+`training/dataset_build/` in Git history (commit f35d04a) records the complete hashes, including retained UF2 build images. This identifies
 the checked source/build evidence; no running Pico flash readback, USB reset or
 firmware flashing was performed, so it is not independent proof of the exact
 bytes currently flashed on the board.
@@ -61,8 +61,8 @@ identical quaternion components and recovery flags** between the two host
 executables. These are tests of identical inputs/timing on the host, not a claim
 that an ARM Pico and host have bit-identical floating-point library behavior.
 
-`dataset/complete_dataset/provenance/audited_gen2_fusion/audit.json` records the numerical results. Its source and
-reference executable files are retained alongside the dataset.
+`audited_gen2_fusion/audit.json` in `training/dataset_build/` in Git history (commit f35d04a) records the numerical results,
+next to its source and reference files.
 
 ## Limits of real-recording replay
 
@@ -78,7 +78,7 @@ Old hardware filtering, prior aliasing, clipped acceleration and historical
 startup calibration cannot be reconstructed from these logs. Original raw
 values, source generation and quality provenance remain available. All
 September orientations are rebuilt with the 5° settings and 30-second settling
-exclusions; the October robot gen2 quaternions are retained. Gyro/velocity
+exclusions; the October robot quaternions are retained. Gyro/velocity
 targets stay unsmoothed.
 
 Each robot recording also receives a same-motion offline-versus-recorded joint
@@ -107,7 +107,7 @@ V1 scale correction. Do not apply those corrections again. Output retains all
 input arrays and updates attitude, flags, settling and validity; it requires a
 new output path. It does not rebuild control labels or modify the frozen corpus.
 A corpus rebuild must also regenerate aligned controls, chunks and checksums.
-The original corpus builders remain archived in the dataset's provenance.
+The original corpus builders remain in `training/dataset_build/` in Git history (commit f35d04a).
 
 The final bundle has 33 recordings and 1,757,300 training rows in 168 chunks.
 Across the 11 native robot recordings, the largest per-recording p99 difference
