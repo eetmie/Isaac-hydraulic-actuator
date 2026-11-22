@@ -1,6 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
 """Import the robot's drive_log/imu_raw pairs as raw-gyro staging chunks.
 
 kaivuriprokkis writes the same pair from operator recordings (simple_drive.py)

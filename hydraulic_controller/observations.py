@@ -1,6 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
 """One observation layout for the simulated plant and measured hardware state."""
 
 from __future__ import annotations

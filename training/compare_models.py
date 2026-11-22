@@ -1,6 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
 """Score several actuator models on one frozen split with the training.actuator rollout metrics.
 
     python -m training.compare_models runs/actuator --split test --cases 200 deployed=models/actuator new=runs/x/model

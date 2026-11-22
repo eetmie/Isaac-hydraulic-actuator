@@ -1,6 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
 """Export a self-contained robot bundle: actor, geometry, collision grid, contract and reference cases.
 
 The robot runs bundles with kaivuriprokkis ``learned_control`` (NumPy and PyTorch only). The bundle pins the

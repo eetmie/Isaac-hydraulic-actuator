@@ -1,6 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
 """Shared causal IMU conversion for recorded and live, axis-aligned excavator IMUs."""
 
 from __future__ import annotations

@@ -1,7 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-#
-# SPDX-License-Identifier: BSD-3-Clause
 """Write a copy of the excavator USD whose boom/arm/bucket chain matches a measured robot profile.
 
 The robot profile (kaivuriprokkis ``configuration_files/profiles/<robot>/control_config.yaml``) gives pin-to-pin

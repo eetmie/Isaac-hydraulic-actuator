@@ -1,6 +1,3 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-# SPDX-License-Identifier: BSD-3-Clause
 """Compile a closed-valve velocity bound into an actuator MLP ("steady" models).
 
 For each arm joint j, the next velocity is clipped to [-c_j, c_j] with c_j = gain * sum |u_j| over the sampled
