@@ -27,21 +27,21 @@ Design choices, and the measurement behind each:
 - **Carriage rocking is not tracked.** The tracked twist comes from the boom,
   arm and bucket joints only. Rocking cannot be driven by the valves, and the
   learned pitch channel rings far longer than the real carriage when started
-  outside the recorded Â±0.3Â° pitch range. Resets therefore start at pitch â‰ˆ 0.
+  outside the recorded ±0.3° pitch range. Resets therefore start at pitch ≈ 0.
 - **Valve chatter costs reward.** An L1 + L2 penalty on valve change per policy
   step keeps commands in the range seen in the recordings. Otherwise the policy
   learns to dither around the deadband and runs the actuator model far outside
   its data.
-- **Commands match the data.** Recorded tip speeds are mostly 30â€“150 mm/s, and
-  the valves barely move the arm below |u| â‰ˆ 0.2â€“0.3. Commands span 10â€“120 mm/s,
-  are held 1â€“3 s and slew at 0.25 m/sÂ². A governor keeps them away from joint
+- **Commands match the data.** Recorded tip speeds are mostly 30–150 mm/s, and
+  the valves barely move the arm below |u| ≈ 0.2–0.3. Commands span 10–120 mm/s,
+  are held 1–3 s and slew at 0.25 m/s². A governor keeps them away from joint
   limits and self-collision (a cached lookup grid).
-- **Hidden plant perturbations.** Each episode draws a valve gain (Â±10 %),
-  offset (Â±0.02) and a 0â€“20 ms transport delay, plus observation noise. The
+- **Hidden plant perturbations.** Each episode draws a valve gain (±10 %),
+  offset (±0.02) and a 0–20 ms transport delay, plus observation noise. The
   critic sees them; the policy does not. Pass `--no_randomize` for a
   deterministic baseline.
 - **Position loop outside the policy.** Draw and circle modes command
-  `v_ref + kpÂ·(x_ref âˆ’ x)` with `kp = 3`, as in the RA-L paper.
+  `v_ref + kp·(x_ref − x)` with `kp = 3`, as in the RA-L paper.
 
 ### Run the draw demo
 
@@ -208,8 +208,8 @@ so they do not fight the predicted motion. This demo models free motion and does
 not provide a validated contact or digging-force response. Arm limits still apply,
 and a held valve at an end stop cannot induce a learned rebound.
 
-The assets include the tested target-drive gains: arm 2400 NÂ·m/rad and
-120 NÂ·mÂ·s/rad; slew 600 NÂ·m/rad and 40 NÂ·mÂ·s/rad. The alternative `target`
+The assets include the tested target-drive gains: arm 2400 N·m/rad and
+120 N·m·s/rad; slew 600 N·m/rad and 40 N·m·s/rad. The alternative `target`
 integration route remains available for compatible three-joint models; the four-channel actuator requires
 `direct`.
 
@@ -236,12 +236,12 @@ This minimal loop starts with zero command/velocity history and omits the demo's
 joint-limit handling. Slew uses another `HydraulicActuatorNet` instance with
 one position, one velocity and one valve channel.
 
-## Dataset â†’ actuator MLP â†’ PPO
+## Dataset → actuator MLP → PPO
 
 There is one local corpus: `dataset/complete_dataset`. It contains **33 unique
 recordings**, 317.7 recorded minutes and **292.9 usable training minutes** in 168
 contiguous 100 Hz chunks. September orientations are rebuilt with the robot's
-current fusion settings (gain 0.5, rejection 5Â°, recovery 2 seconds); matching
+current fusion settings (gain 0.5, rejection 5°, recovery 2 seconds); matching
 October orientations are retained. Velocity targets remain unsmoothed raw gyro.
 Historical recording labels live in provenance, not separate training pipelines.
 See [the fusion audit](offline_fusion_audit.md).
