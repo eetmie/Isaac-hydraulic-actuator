@@ -103,6 +103,13 @@ trajectory replay and batched benchmarks. It needs no Isaac Sim. The soil is
 experimental and is not coupled to the learned hydraulic actuator yet; see its
 README for setup, model assumptions and the Newton comparison plan.
 
+The [load-aware dynamics roadmap](load_aware_dynamics.md) covers ROS-bag
+data collection and validation of response to external loads. Its
+[force-coupling comparison](force_coupling_comparison.md) proposes offline
+tests of PD tracking and analytical force-to-motion correction. These are
+planned extensions for controller training, tuning and contact tasks; a VLA
+training environment is one example consumer.
+
 ## Tune the robot's joint PID
 
 The same plant can tune the classic controller on the real machine: the
@@ -142,12 +149,14 @@ on, or plan with, this very network.
 
 ## Robot integration
 
-The pivot controller is ready for simulation playback and evaluation. The current
-native robot runtime still needs a pivot-aware PPO adapter and sequence-parity
-checks. The legacy `learned_control` bundle exporter below supports tip policies
-only and rejects pivot, lookahead and preference-conditioned policies. Actor-only
-TorchScript export is available through `ControllerPolicy.export()`; it does not
-include the command conversion or history/governor runtime.
+`export_robot_bundle.py native` exports pivot policies for the native robot
+runtime, including actor weights, geometry, collision checks and reference cases
+for command conversion, history, governor and inference parity. See
+[robot deployment](robot_deployment.md) for the native export and runtime contract.
+The legacy `learned_control` bundle exporter below supports tip policies only and
+rejects pivot, lookahead and preference-conditioned policies. Actor-only
+TorchScript export through `ControllerPolicy.export()` does not include the
+surrounding command conversion or history/governor runtime.
 
 The legacy robot implementation runs controllers with kaivuriprokkis
 `learned_control` (see its README); it needs no copy of this repository.
