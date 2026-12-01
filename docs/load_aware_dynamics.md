@@ -1,137 +1,194 @@
 # Load-aware hydraulic dynamics
 
-Status: proposed extension to the current free-motion plant. Compare PD tracking and analytical force-to-motion correction against recorded machine motion before selecting a formulation. Preserve unloaded behavior while adding controllable response to external loads.
+Status: `LoadGate` is implemented in the plant ([`core.py`](../hydraulic_controller/core.py)) and unit-tested.
+Its parameters are not fitted to the machine yet, and neither the PPO environment nor Isaac playback sets
+`plant.load` yet.
 
-The plant supports controller training, PID/MPC tuning, contact-task evaluation and visual policy training. The learned dynamics model predicts machine motion; a policy or controller trained against it produces commands for the real machine. Runtime-contract parity and hardware validation remain separate requirements, described in [robot deployment](robot_deployment.md). Command-replay accuracy alone does not establish controller transfer.
-
-## Recommendation
-
-Keep the existing pretrained hydraulic model as the baseline. First compare **improved PD tracking** with an **analytical force-to-motion correction**, using identical real ROS-bag trials. The full [force-coupling comparison and simulation-only proof of concept](force_coupling_comparison.md) defines that experiment, including gain mathematics, reference windup, gravity/rocking ownership and staged validation. Neither candidate is presumed more accurate.
-
-The bounded **load-conditioned residual MLP** described below remains a follow-up if a fitted analytical response misses important effects. Start with tunable resistance/slowdown, then fit its parameters or a small residual using recordings of this machine digging this sand. The first objective is useful differences between free motion, shallow cutting, deeper cutting, loaded lifting, stopping, and unloading; accurate force reconstruction is not a prerequisite.
-
-Make `load_strength=0` reproduce the existing plant, `1` mean the fitted condition, and use a bounded range around `1` for simulation variation. Keep resistance, carried payload and hydraulic flow competition separate enough to tune and inspect. A single arbitrary speed multiplier can demonstrate the seam, but cannot distinguish a full bucket from a difficult cut.
-
-ROS bags are the canonical recording artifact. Preserve synchronized sensor, motion and applied-command streams; add images and heightmaps for tasks that use them. Conversion to a policy-specific training format is outside this dynamics plan.
-
-## What already exists
-
-| Component | Existing contract | Consequence |
-|---|---|---|
-| `models/actuator_pivot` | 100 Hz; four motion channels `[boom, arm, bucket, carriage pitch]`; three valves; 0.4 s velocity history and 0.6 s valve history | Reuse weights and causal history layout; do not retrain the whole system first |
-| `HydraulicPlant.step` | Predict velocity, clamp/guard, integrate joint position; no load input | Define a load-input seam and choose reference versus corrected-state history explicitly for each candidate |
-| `soil2d.Soil` | Batched 2D MPM, `step(pose, twist)`, reaction wrench | Can supply a simulated load proxy; force magnitude is not yet calibrated |
-| Pivot controller | 20 Hz actor, 100 Hz sensor history; currently no force input | It can initially react to changed measured motion without an input-schema change; retraining/randomization must subsequently expose it to loaded dynamics |
-
-Sources: [plant implementation](../hydraulic_controller/core.py), [actuator metadata](../models/actuator_pivot/model_meta.json), [soil interface](../soil2d/solver.py).
-
-## Stage 1: controllable load response, before fitting data
-
-Build one simulation-only load adapter with a traceable input/output contract:
+The actuator MLP was trained on free motion only, and it stays frozen: it holds the real machine's behaviour.
+External load acts **outside** the network, as a bounded speed factor per arm joint:
 
 ```text
-measured simulated q/v and valve history -> frozen free-motion MLP -> v_free
-soil wrench / payload / contact state  -> load features            -> correction
-v_next = bounded(v_free + correction)
-q_next = joint_limit_guard(q + 0.01 * v_next)
+tau_L = J(q)^T w                                     # bucket wrench -> boom/arm/bucket load [N m]
+rho*  = clip(-tau_L * tanh(v_free / eps) / tau_stall[joint, direction], 1 - max_boost^2, 1)
+rho   = max(rho*, rho + dt/(lag + dt) * (rho* - rho))   # rises at once, releases over `lag`
+v     = sqrt(1 - rho) * speed_scale * v_free          # orifice flow: sqrt(supply - load pressure)
+q    += dt * v
 ```
 
-For the first demonstration, use a smooth nonnegative attenuation for the three actuated arm channels. Estimate opposing load from joint-load sign relative to intended motion, normalize by fitted load scales, and attenuate `v_free` toward zero as resistance increases. Near zero velocity, use a hysteretic intended-motion direction from recent valve demand/model prediction rather than dividing by velocity. Give high resistance an explicit soft stall region and a bounded release time. Do not make sudden resistance changes create a velocity impulse. Keep the unmodified carriage-pitch prediction initially and label that limitation.
+- **Free history:** the network keeps its own free velocity `v_free` as its velocity history. It receives the
+  physical `q`.
+- **Observations:** they use the physical velocity (`HydraulicPlant.velocity_history`).
+- **Parameters:** stall torque per joint and direction, `lag`, and `max_boost` for loads that aid the motion.
+  They live on `plant.load_gate` and are randomized per episode like `deadband.ticks`.
+- **Carriage pitch:** not gated.
+- **Identity:** an infinite stall (the default) or a zero load gives exactly the free plant, bit for bit. This
+  is tested in `tests/test_load_gate.py` and was checked on the GPU against the previous plant over
+  4096 envs × 20 s.
 
-This heuristic models slowed motion and stalls, not contact mechanics, rebound or load-induced drift. Supporting soil forces, payload gravity and release can do work on the robot; do not apply a blanket "all contact must oppose every joint" rule to the later learned model. Start with resistance-only behavior, then add a separate payload effect when loaded-lift data exist.
+## Why this form
 
-Expose a few interpretable knobs: resistance strength, three directional load scales, onset/release time, payload scale, and shared-flow sensitivity. Fit these before increasing network capacity. Preserve existing valve delay/deadband histories. A bound on corrective velocity or acceleration is a numerical guard, not a physical torque limit.
+A valve meters flow through an orifice, so joint speed falls as `sqrt(1 - load/stall)` and stops at relief
+pressure ([Nan & Hutter 2024](https://doi.org/10.3929/ethz-b-000667484) eq. 1;
+[Werner et al. 2026](https://arxiv.org/abs/2605.09465) calibrate the same law by stalling the tool in the
+ground). The construction has these properties:
 
-## Optional follow-up: fit a small residual using the bags
+- **Bounded speed:** for any finite load, speed stays within `[0, max_boost] × speed_scale × v_free`.
+- **Fails loudly:** a non-finite load, a stall ≤ 0 or NaN, `lag` < 0 or `max_boost` < 1 raises `ValueError`.
+  Nothing is silently repaired. This check costs one GPU sync per tick.
+- **No windup:** the position is always physical.
+- **Bounded release:** release follows a bounded ramp.
+- **Stays in the training data:** the network never leaves its free-motion velocity and valve inputs. This
+  relies on `hist_q == 1` (true for both released actuators); with a longer angle history, a stalled angle
+  history would contradict the free velocity history.
 
-Use the current MLP, frozen, on causal **actual** velocity histories. Train a compact residual (for example two 64-unit hidden layers as an initial engineering choice) to predict the next-velocity error. Inputs should contain q, the current/recent velocities and all three valve histories, the nominal prediction, and load features. One shared network sees all three joints so it can represent simultaneous boom/arm/bucket motion and shared hydraulic effects.
+### Experiments (2026-12-01, `models/actuator_pivot`)
 
-One candidate form is:
+**Whose velocity history the network sees.** Two variants were run offline in torch: valve open and joint
+blocked for 2 s, then released, over 54 pose/joint/valve cases.
 
-```text
-v0 = F_frozen(history)
-delta = residual_bound * tanh(G(history, load) - G(history, zero_load))
-v_next = v0 + load_strength * delta
-```
+- **Network fed the physical velocity:** it believes in the stall, and partial loads compound. A load that
+  should allow 50 % speed collapses to about 7 %, because the network leans on its own history.
+- **Network keeps its free history:** it stays in distribution. Its release is bounded by the gate's lag.
 
-The subtraction anchors the residual to zero when the entire load state/history is zero. Keep limits on final velocity and change per tick; test the stop behavior explicitly. Train on the same discrete 10 ms transition used at runtime, not an uncalibrated acceleration equation. Start by correcting only the arm channels. Add a bounded carriage-pitch correction only if loaded rocking errors matter in held-out recordings; the current fourth output already contains learned rocking, so a second mechanical rocking model could double-count it.
+**Old route: MLP velocity → integrated target → PhysX PD drive.** This was run in Isaac Sim on the 200
+held-out windows, with the arm drive at K=2400 and D=120:
 
-**Important recurrence change:** `HydraulicPlant.speed_scale` currently retains an unscaled `_v_model` history for its intended speed-randomization semantics. A learned load correction must use the corrected physical velocity as its subsequent input when trained from measured loaded histories. Do not merely change `speed_scale` every tick while leaving an imaginary unloaded velocity hidden in the model. Keep load adaptation and existing domain perturbation semantics separate, and use `MeasuredHistory` for controller observations. [Current history handling](../hydraulic_controller/core.py).
+- **Free space:** tracking costs almost nothing, 4.20° vs 4.20° path error at 30 s with sim clamps. Link
+  inertias are tiny and gravity is off.
+- **Network fed measured joint state:** worse, 4.26°. At K=24 it reaches 7.05°. At K=24000 it is unstable
+  (pre-clamp 29.8 rad/s).
+- **Against a box:** the reference winds up about 10° and the uncommanded arm folds about 60°. Drive torques
+  are unbounded (the USD sets no effort limits).
+- **Measured-state variant in contact:** chatter at zero valve, and an 80 rad/s break-free at K=24000.
 
-Fit one-step prediction first, then short rollout losses (e.g. 0.1, 0.5 and 1 s) with real startup histories. Evaluate complete open-loop digging strokes; a small one-step residual error can still drift badly over seconds. Version the combined model and load feature normalization independently of the original released weights.
+**GPU stress sweep.** 16384 episodes × 20 s, 43 s wall time on an RTX 5070 laptop GPU, 5.3 ms per 100 Hz
+tick for all 16384 environments.
 
-## Load features without installing force sensors
+Setup:
 
-The minimum viable fit predicts **motion under a load proxy**, not true forces. Use features obtainable consistently from simulated or recorded geometry: penetration relative to the current heightmap, bucket angle, insertion/cutting direction, swept area/depth, contact flag, approximate bucket fill and recent load proxy. Include confidence/validity for incomplete maps. Preserve history through contact exit because material may remain in the bucket.
+- **Poses:** uniform over the full joint range, not only digging poses.
+- **Valves:** random piecewise-constant valves.
+- **Gate parameters:** stall ×0.6–1.4 per joint and direction, `lag` 10–100 ms, `max_boost` 1–1.3.
+- **Load magnitudes:** 0.05–5× stall.
+- **Load kinds:** steps, ramps, 1–50 Hz on/off chatter, payloads, penalty walls with friction
+  (stall depth 0.1–50 mm), and 1e6 spikes. The sweep also injected inf/NaN loads; those now raise
+  instead.
 
-Replay the measured bucket trajectory through `soil2d` offline to produce candidate reaction features. This uses the observed initial terrain and actual bucket motion; it must not use future motion to build a feature presented as available at the start of a prediction interval. Store replay settings, frame/origin transform and force scale with the derived stream. These wrenches are simulated estimates, not ground-truth force labels. A simpler penetration/speed proxy should remain a baseline: it may generalize better than a poorly scaled detailed force estimate.
+Ratios below are against the free plant, with the same valves and starting pose.
 
-Without measured force, soil stiffness/force scale and hydraulic sensitivity are confounded: many parameter pairs can explain the same slowdown. Fix a plausible soil scale and fit motion response, or fit a deliberately dimensionless resistance index. Do not simultaneously optimize arbitrary soil and hydraulic force parameters and claim their values are physically identified.
+| Plant | Non-finite | Peak accel p99 | Release peak | Network input beyond free range | Speed at 30–70 % stall (√-law expects 0.73) |
+|---|---:|---:|---:|---:|---:|
+| Gate (network keeps free history) | 0 | 1.00 | ≤ 0.97 | 0 episodes | 0.74 |
+| Gate, network fed physical velocity | 0 | ≤ 1.29 | ≤ 1.36 | 780 episodes | 0.29 (collapse) |
 
-Weigh the material emptied from each completed scoop into a tared container. This cheaply anchors payload mass and lets loaded lifts be separated from in-ground resistance. A final scoop weight is a training label/summary, **not** a causal input for earlier timesteps. Optional chamber pressures, supply pressure or motor/pump electrical measurements improve load interpretation if already accessible, but the first dataset need not wait for them. Cylinder pressure-to-load conversion additionally needs piston areas, geometry and friction/inertia treatment; pressure alone is not a direct bucket-force measurement.
+**Neutral drift** with all valves closed is 0.0005 rad/s, the same as the free plant.
 
-The residual is a **simulation plant component** and does not need to run on the real robot: the real robot supplies its own dynamics. A deployed controller that uses new load features needs a causal estimator for them. Perfect simulated wrench/fill can remain plant or privileged-training inputs. Forward-model reuse in a deployed model-based controller is a separate integration choice.
+**Walls:**
 
-## Exact soil-to-arm mapping
+- **Stiff walls** (stall depth 0.1–1 mm) are penetrated 1.7 mm at p50 and 7.5 mm at p99, about one tick of
+  travel.
+- **Lagged pressure rise:** with it, the joints coasted into the wall for the whole lag, 12 mm at p50
+  regardless of stiffness. The attack is therefore instant.
+- **Grazing motion** penetrates further, up to 14× the stall depth. Only the joints whose load reaches stall
+  stop.
 
-`Soil.wrench()` reports `[Fx, Fz, torque_ccw]` on the bucket, in N/Nm, averaged over the completed soil frame and taken about its bucket origin. Positive soil rotation is CCW in the XZ plot, equivalent to **negative world Y**. Effective width is already included in the result; do not multiply by bucket width again. [Declared convention](../soil2d/README.md).
+The scripts live in the session scratchpad, not the repo. Re-run them before quoting the numbers.
 
-1. Establish a rigid transform from the soil bucket origin and profile to the actual CAD bucket. The supplied soil2d bucket is an illustrative profile; replace/align it to this robot's traced bucket before fitting. Angle conversion includes this fixed profile offset as well as the sign change.
-2. Express force in the same arm plane/frame as the Jacobian. For nonzero slew, rotate world force/terrain into that plane; the current planar controller assumes fixed slew. Start validation at fixed heading.
-3. Convert moment sign: `My_at_origin = -torque_ccw`.
-4. If the Jacobian refers to point `p` (tip or pivot) instead of soil origin `o`, shift moment: `M_p = M_o + (o-p) cross F`. Its Y component is `My_p = -torque_ccw + (oz-pz)*Fx - (ox-px)*Fz`.
-5. Compute `tau = J_p.T @ [Fx, Fz, My_p]`. The returned four-column Jacobian includes carriage pitch. Use the first three loads for the initial arm correction; retain the fourth for diagnostics and later rocking work. [Jacobian convention](../hydraulic_controller/kinematics.py).
+## Using it
 
-Verify with independent virtual-work checks: `tau dot qdot` equals `wrench dot tip_twist`; shifting the reference point leaves joint loads unchanged; a known downward payload gives the expected gravitational moment. Include pure force, pure torque and nonzero bucket offsets. Do not feed torque about the soil origin directly to the tip Jacobian.
+**Torch PPO training.** Before each `plant.step()`, compute the bucket wrench from a cheap contact model and
+set `plant.load = J[:, :, :3]^T @ w`, using `plant.kinematics.pose_jacobian(plant.q)`. Keep contact
+parameters coherent per episode, not per tick.
 
-## Causal coupling and performance
+**Do not make the wrench depend on `plant.v`.** Compute damping, viscous drag and Coulomb-friction direction
+from penetration, or from the free velocity `plant._v_model`. With instant attack and lagged release, a load
+of `-c * plant.v` locks into a period-2 limit cycle (s alternating 0 / 0.5) once `c*v/stall > ~1`.
 
-For the first coupled implementation, set soil `frame_dt=0.01` with its existing `dt=0.0005` (20 substeps), retaining both hydraulic and load histories at 100 Hz. At tick t, use the latest completed wrench to predict the next robot motion, advance soil over that actual bucket displacement, and use its new mean wrench on the following tick. Compute bucket twist from the start/end poses with continuous angles. This is an explicit, one-tick-delayed coupling; bound/filter its response and compare step sizes before treating it as stable. Do not step the soil repeatedly while iterating a robot prediction unless a proper state rollback exists.
+Couple one tick late: wrench from the current pose, then step.
+A downstream policy cannot see why it stalls from kinematics alone (Egli's thesis), so consider the gate
+factor, or `rho`, as a privileged observation.
 
-The existing default soil frame is 20 ms. Holding its wrench for two hydraulic ticks is a possible throughput option after comparing penetration, contact onset and stall behavior against the 10 ms version. Rendering and map publication have their own clocks. Record the load sample's acquisition/availability times and age.
+**Isaac Sim.** Keep the plant authoritative and write joints directly. Use PhysX only to *measure* contact:
 
-Keep correction and history operations batched on the GPU. Current `Soil.step` accepts NumPy and `wrench()` calls `.numpy()`, so a device-array adapter is needed before many-environment training; share the impulse buffer and divide by `frame_dt` on device. Reuse CUDA graphs, avoid a CPU transfer for every environment/tick, and time soil, network, state coupling, sensing and recording separately. A small residual should be cheap compared with soil and rendering, but measure rather than assume.
+1. Read a `ContactSensor` on the bucket.
+2. Map the force with `J^T`.
+3. Set `plant.load`.
 
-If full soil2d is still too expensive for large batched training or data collection, fit a compact load surrogate to its traces plus measured motion response and retain full soil for selected validation. Use coherent per-episode/region parameters, not independent random load every tick. Otherwise the policy learns jitter rather than terrain response.
+A directly written body reports penalty-like contact forces, so check their scale. If that is unreliable, the
+alternative is a velocity drive with stiffness 0 and effort limit = stall torque, re-anchored each tick to the
+measured `q`, which cannot wind up.
 
-## First recording session: concrete pilot
+**Wrench to joint load.** `pose_jacobian` rows are `[x, z, angle about +Y]` at the tip.
 
-The following is a proposed **pilot budget**, not an established sample-complexity requirement. Inspect coverage/error after this batch before collecting more.
+- Express the wrench at the same point and frame.
+- For `soil2d`, `My = -torque_ccw`.
+- Shift the moment: `M_p = M_o + (o - p) × F`.
+- Do not apply the effective width twice.
+- Use the first three Jacobian columns. Carriage pitch is ungated.
+- Check with virtual work: `tau · qdot = w · twist`.
 
-| Block | Suggested pilot | What it separates |
-|---|---|---|
-| Free motion | 5-10 min warm-machine motions, each arm axis in both directions, combined motions, command releases | Baseline error, temperature/session shift, hydraulic delays and shared flow |
-| Loaded lifting | Empty + two or three weighed payload amounts; 3 repeats at two reaches | Payload vs cutting resistance and direction dependence |
-| Controlled cuts | 3 depths × 2 speeds × 2 bucket angles × 3 repeats = 36 short strokes | Depth, rate, orientation and repetition variability |
-| Combined digs | About 10-15 complete penetrate/curl/lift/hold/dump cycles | Coupled valves, retention, contact exit and release |
-| Recovery | Several ordinary stop/reverse/withdraw cases under moderate contact | Stall recovery and neutral response; do not deliberately overload the machine |
+## Fitting from digging recordings (no force sensors)
 
-Include loose freshly leveled sand and repeatedly worked sand; record preparation, approximate moisture condition and depth, since the same sand can have different packing. Reset/level between designated repeated trials and explicitly mark trials that reuse disturbed terrain. Keep one entire session/day and one depth/angle combination untouched for evaluation. End with a short free-motion repeat to detect drift over the session.
+The network stays frozen. Only the gate (and later a contact model) is fitted:
 
-Record **ROS bags** containing raw IMU/gyro packets where available, derived joint angles/rates including carriage pitch, actual applied valve commands/PWM after limiting, requested operator/controller commands, healthy/stale flags, acquisition timestamps and receipt timestamps, depth/images, sensor-derived heightmaps, calibrated transforms, episode/reset/contact annotations, and payload weights. Use existing topic names where present; add a small versioned diagnostics message for new fields rather than relying on CSV side channels. Store model/config/calibration/firmware hashes and joystick deadband/scaling in bag metadata or a companion immutable manifest.
+1. **Replay.** Run the frozen network on each recording's applied valves, the measured `q`, and its own free
+   history: exactly the runtime recurrence.
+2. **Observe the slowdown.** Over short windows with |v_free| > 0.05 rad/s, compute
+   `s_obs = Σ v_meas·v_free / Σ v_free²` and `rho_obs = 1 - s_obs²`.
+   - Free-motion segments should give `s ≈ 1`. Their spread is the noise floor.
+   - Stalls, breakouts and releases give `lag` and the shape of the response.
+3. **Fit the absolute stall torque.** It needs one known load:
+   - a weighed payload lift, where `tau = J^T m g` and `tau_stall = tau / rho`;
+   - or relief pressure × cylinder area × lever arm.
 
-The 100 Hz model input at t uses the latest complete sensor packet available by t and the command actually applied during the relevant interval. Record command issue/application distinction when possible. Do not nearest-neighbor join to a future packet or use centered smoothing as a causal input. Preserve raw streams and dropout masks; reject/resegment discontinuities and warm the model with at least its full 0.6 s command history. Prefer 1-2 s pre-roll and a neutral tail around each trial. Camera/map rates need not be 100 Hz; associate each sample with its timestamp and age. Heightmaps are essential context here, not a substitute for synchronized proprioception.
+   Without one, everything stays in "fraction of stall" units. That is enough for randomization but is not
+   in newtons.
+4. **Fit the load model.** Fit the contact or soil model to reproduce `rho_obs`. Soil force scale and stall
+   are confounded without force data, so fix one.
+5. **Fine-tune by rollout.** The gate is a few differentiable tensor operations, so fine-tune
+   `tau_stall`, `lag` and `max_boost` (and the soil parameters) with a 0.5/1/2 s rollout loss on joint angles.
+6. **Later: learned correction.** If needed, add a zero-initialized learned correction *inside* the gate,
+   `s = max_boost · sigmoid(logit(s_law / max_boost) + r(·))`. It can only reshape the gate, so it remains
+   bounded. Candidates: flow sharing between joints, pose- or valve-dependent stall (linkage, open-centre
+   valves).
 
-## Acceptance gates
+**Gates before trusting a fit:**
 
-1. **Identity:** load disabled reproduces the pinned baseline; empty/no-contact cases do not materially degrade. Test full histories and reset, not just isolated states.
-2. **Useful response:** increasing controlled resistance gives slower forward progress/stall where expected; removal recovers smoothly. Loaded lifting and unloaded motion differ in the direction seen in bags. Report behavior by trial class, not a single pooled RMSE.
-3. **Held-out motion:** compare baseline, tuned attenuation and residual on per-joint velocity error and 0.1/0.5/1/5 s position rollouts; report stop-distance/time, stall detection/recovery, bucket-tip path, and carriage motion separately. Split entire trials/sessions before making overlapping windows or normalizers.
-4. **Numerical behavior:** finite long rollouts, no unexplained neutral drift, limited transitions on force onset/release, independent batched histories, no reset leakage, and invariance of wrench-to-load mapping under reference-point changes.
-5. **Controller robustness:** test the unchanged pivot controller against the fitted plant, then retrain/randomize only if it needs adaptation. Evaluate on held-out learned load models/parameter ranges and ultimately actual recorded or measured machine behavior; success on the training model is insufficient.
-6. **Performance:** report warmed p50/p95/p99 and environments × simulated seconds per wall second for 1/8/32 environments, plus the actual collection cost including sensing and bag recording. Current-machine slowness is not a blocker; it identifies the next optimization.
+- Free-motion 1/10/30 s error is unchanged with no load.
+- Held-out `s(t)` RMSE and correlation per joint.
+- Stall detection and onset-time error, and breakout and release time.
+- Per-stroke joint and tip error at 1/5/10 s.
+- The stress sweep stays clean.
 
-## Example: VLA training environment
+Split by whole session, and keep one depth/angle condition unseen.
 
-A camera-and-heightmap environment such as `sim-scratchpad` is one consumer of the loaded plant. It can generate ROS-bag demonstrations or support policy training using the same action semantics as deployment. Heightmaps have already been useful in the Newton + SmolVLA experiment; preserve their frame, encoding, missing-cell convention and timing when transferring. The hydraulic project owns motion/load response; the environment owns task logic, cameras, observation processing and episode recording. Its visual PBD soil currently prescribes bucket motion and does not provide calibrated reaction forces.
+**What the recordings need:**
 
-This use case does not require coupling the hydraulic model to a particular VLA architecture or dataset converter. Evaluate the plant independently with command replay, then evaluate the controller or VLA with its real runtime contract.
+- Applied valve commands and measured joint angles and rates, at 100 Hz with causal timestamps.
+- At least 0.6 s of pre-roll.
+- Free motion from the same session.
+- Cuts at a few depths and speeds.
+- Stalls and releases.
+- Weighed payload lifts, for absolute scale.
+- Heightmaps if the contact model should use depth.
 
-## Research and design basis
+## Known limits
 
-- Egli & Hutter use a measured hydraulic dynamics model for excavator tracking, supporting reuse of the existing learned machine model rather than requiring a full hydraulic circuit simulator. This does not establish load calibration for this robot. [A General Approach for the Automation of Hydraulic Excavator Arms Using Reinforcement Learning](https://www.research-collection.ethz.ch/entities/publication/1eac0d1e-5ff5-4d6f-a2c6-cf6da894db31).
-- Egli et al. demonstrate excavation with randomized soil parameters and adaptation through proprioception. This supports prioritizing plausible variability and observed response over exact identification of every soil parameter; their full-size-machine result is not evidence of performance on this robot. [Soil-Adaptive Excavation Using Reinforcement Learning](https://www.research-collection.ethz.ch/entities/publication/d126621d-6d1b-42c5-870c-bd69dd6195a4).
-- Semi-parametric model learning has been evaluated as a way to combine a prior with learned model correction. The proposed frozen-MLP residual is our engineering adaptation, not a reproduction of that paper's inverse-dynamics methods. [Comparing Semi-Parametric Model Learning Algorithms for Dynamic Model Estimation in Robotics](https://arxiv.org/abs/1906.11909).
-- Werner et al. use GPU-parallel MPM, material state and a calibrated machine interface for cross-machine soil manipulation. That supports maintaining the distinction between soil/task representation and machine response; their controller/solver is not claimed to be implemented here. [Size Doesn't Matter: Material-State Reinforcement Learning for Excavator Transferable Soil Manipulation](https://arxiv.org/abs/2609.12677).
+- **Constant stall torque:** the √-law with one stall torque per joint and direction is an assumption. The
+  linkage makes stall depend on pose, and open-centre valves make it depend on valve opening.
+- **No backdrive:** loads above relief do not backdrive a joint. A stalled joint holds.
+- **Sticky reversal:** `rho` is one value per joint and carries over when the valve reverses, so backing out
+  of a stall recovers over about `lag` (0 → 0.83 in 0.12 s at lag = 0.1) rather than at once.
+- **Flow sharing:** redistribution when one function stalls is not modelled.
+- **Carriage pitch:** rocking under load is not modelled.
+- **Grazing contact:** penetration under grazing contact belongs to the penalty contact model, not the gate.
 
-The equations, pilot size, residual architecture and staged gates above are recommendations derived for this codebase. They remain to be implemented and tested. First useful deliverable: synchronized same-sand ROS bags plus a replayable benchmark showing where the current free-motion model overpredicts speed, then a load knob that reproduces the observed slowdown without damaging no-load behavior.
+## Superseded proposals
+
+Earlier versions of this page and `force_coupling_comparison.md` proposed the following:
+
+- **PD targets into the articulation:** measured above. It winds up and folds uncommanded joints.
+- **A spring-damper correction around the MLP reference:** its force is unbounded, and it pulls the joint
+  back after release.
+- **A residual fed physical velocity history:** the history itself collapses partial loads.
+- **A ROS-bag/VLA programme:** proposed before any seam existed.

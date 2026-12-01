@@ -65,8 +65,8 @@ uv run --project ../.. python train_controller.py --actuator-run runs/actuator -
 PPO trains on the GPU with the MLP as the plant, no simulator (about half an hour). Details, design
 choices, PID tuning and robot export: [the guide](docs/guide.md) and [robot deployment](docs/robot_deployment.md).
 
-Planned load response: [the dynamics roadmap](docs/load_aware_dynamics.md) and
-[PD versus analytical force coupling](docs/force_coupling_comparison.md), including ROS-bag replay experiments.
+Contact load: [load-aware dynamics](docs/load_aware_dynamics.md). A pressure-limited gate (`LoadGate`)
+slows the frozen MLP's motion under external load, bounded for any force. Fitting it to digging data is next.
 
 ## Layout
 

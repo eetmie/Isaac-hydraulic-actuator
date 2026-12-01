@@ -156,9 +156,7 @@ class SensorObservation:
     def prime(self, ids):
         """Fill selected histories with the plant's own past motion, for episodes that start mid-motion."""
         plant = self.plant
-        self.history.v[ids] = torch.cat(
-            (plant.v[ids, None], plant.model.v_history[ids, :-1] * plant.speed_scale[ids, None]), dim=1
-        )
+        self.history.v[ids] = plant.velocity_history(ids)
         self.history.u[ids] = plant.u_cmd_history[ids]
         self.v_queue[ids] = plant.v[ids, None]
 

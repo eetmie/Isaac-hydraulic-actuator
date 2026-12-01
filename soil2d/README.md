@@ -159,10 +159,8 @@ alone cannot make its MLP slow down. A future adapter must transform the bucket
 wrench to joint loads using a consistent Jacobian/reference point and connect
 it to a calibrated load-aware plant. RL follows that connection.
 
-See the [load-aware hydraulic dynamics plan](../docs/load_aware_dynamics.md)
-for the ROS-bag recording pilot and the
-[force-coupling comparison](../docs/force_coupling_comparison.md) for offline
-PD-versus-analytical-response experiments.
+See [load-aware hydraulic dynamics](../docs/load_aware_dynamics.md) for the
+plant side (`plant.load = J^T w` feeding `LoadGate`) and the wrench sign conventions.
 
 ## Newton comparison
 

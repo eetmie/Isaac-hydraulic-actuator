@@ -103,12 +103,9 @@ trajectory replay and batched benchmarks. It needs no Isaac Sim. The soil is
 experimental and is not coupled to the learned hydraulic actuator yet; see its
 README for setup, model assumptions and the Newton comparison plan.
 
-The [load-aware dynamics roadmap](load_aware_dynamics.md) covers ROS-bag
-data collection and validation of response to external loads. Its
-[force-coupling comparison](force_coupling_comparison.md) proposes offline
-tests of PD tracking and analytical force-to-motion correction. These are
-planned extensions for controller training, tuning and contact tasks; a VLA
-training environment is one example consumer.
+[Load-aware dynamics](load_aware_dynamics.md) describes `LoadGate`. External joint
+load scales the frozen MLP's motion by a pressure-limited flow factor. The page
+also covers the experiments behind it and how to fit it from digging recordings.
 
 ## Tune the robot's joint PID
 
@@ -301,4 +298,3 @@ The tool needs a host C compiler. See the audit for input units and the limits o
 replaying 200 Hz recordings from the 416 Hz firmware. Raw inputs, recording
 provenance, corpus validation and checksums stay with the dataset. Dataset files,
 run outputs and retired release archives are local and ignored by Git.
-

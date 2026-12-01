@@ -188,7 +188,6 @@ class MixedModelBatch(HydraulicModelBatch):
         return v + prediction if src.target_mode == "delta_velocity" else prediction
 
 
-
 class DeadbandGate:
     """Extra spool dead time when a valve opens from a re-centered spool or reverses through center.
 
@@ -205,7 +204,7 @@ class DeadbandGate:
     def __init__(self, count: int, device: str, closed: float = 0.03, min_closed: int = 10):
         self.ticks = torch.zeros(count, 3, 2, dtype=torch.long, device=device)
         self.wait = torch.zeros(count, 3, dtype=torch.long, device=device)
-        self.sign = torch.zeros(count, 3, dtype=torch.long, device=device)   # open direction, 0 = re-centered
+        self.sign = torch.zeros(count, 3, dtype=torch.long, device=device)  # open direction, 0 = re-centered
         self.closed_for = torch.zeros(count, 3, dtype=torch.long, device=device)
         self.closed, self.min_closed = closed, min_closed
 
@@ -228,6 +227,49 @@ class DeadbandGate:
         return torch.where(opening & ~opened, 0.0, u)
 
 
+class LoadGate:
+    """Pressure-limited valve flow under external load: each arm joint moves at ``sqrt(1 - rho)`` x its free speed.
+
+    A valve meters flow through an orifice, so flow falls as sqrt(supply - load pressure) and stops when the
+    load reaches the relief pressure. ``rho`` is the external joint load [N m] opposing the model's flow
+    direction as a fraction of the stall torque ``stall`` [count, 3, 2] per joint and direction (-, +). It
+    follows a rising load at once and decays over ``lag`` [s] (oil compressibility), a bounded release ramp. An aiding load may speed the joint
+    up to ``max_boost``. The actuator network never sees the load and keeps its free-motion history, so any
+    contact leaves it inside its training data and the speed stays within [0, max_boost] x the free speed.
+    Infinite stall (the default) or zero load is the identity.
+    """
+
+    STATE = ("rho",)
+
+    def __init__(self, count: int, device: str, eps: float = 0.02):
+        self.stall = torch.full((count, 3, 2), math.inf, device=device)
+        self.lag = torch.full((count, 1), 0.03, device=device)  # [count, 1]: assign with lag[ids, 0]
+        self.max_boost = torch.ones(count, 1, device=device)  # [count, 1]
+        self.rho = torch.zeros(count, 3, device=device)
+        self.eps = eps  # [rad/s]: flow direction without dividing by a near-zero velocity
+
+    def reset(self, ids: torch.Tensor) -> None:
+        self.rho[ids] = 0
+
+    def __call__(self, load: torch.Tensor, velocity: torch.Tensor, dt: float) -> torch.Tensor:
+        """Speed factor [count, 3] for arm joint loads [N m] and free model velocities [rad/s]."""
+        direction = torch.tanh(velocity / self.eps)
+        if not (
+            torch.isfinite(load).all()
+            and (self.stall > 0).all()
+            and (self.lag >= 0).all()
+            and (self.max_boost >= 1).all()
+        ):
+            raise ValueError("LoadGate needs finite load, stall > 0 (inf = off), lag >= 0 and max_boost >= 1")
+        stall = torch.gather(self.stall, 2, (velocity > 0).long()[..., None])[..., 0]
+        target = torch.maximum(-load * direction / stall, 1 - self.max_boost**2)
+        target = target.clamp(max=1.0)
+        # Fast attack, slow release: pressure rises with the load, flow recovers over ``lag``. A lagged rise
+        # would let the joint coast into a stiff obstacle at full speed for the whole lag.
+        self.rho = torch.maximum(target, self.rho + dt / (self.lag + dt) * (target - self.rho))
+        return (1 - self.rho).clamp_min(0).sqrt()  # rho <= 1; the clamp only absorbs float rounding
+
+
 class HydraulicPlant:
     """Authoritative learned state, shared by training, benchmark and Isaac playback.
 
@@ -238,12 +280,26 @@ class HydraulicPlant:
     ``speed_scale`` multiplies the model's joint velocities before integration, while the network keeps its own
     unscaled history. It emulates the measured model-vs-machine speed spread without leaving the model's data range.
 
+    ``load`` [count, 3] is the external generalized torque on boom/arm/bucket [N m] (``J^T w`` of a bucket
+    wrench), set by the caller before each ``step``; ``load_gate`` turns it into a speed factor (``LoadGate``).
+
     ``extra_models`` spreads the environments over further actuator networks (see ``MixedModelBatch``).
     ``tracked_point`` picks the point whose twist is observed and tracked (``kinematics.TRACKED_POINTS``).
     """
 
     # Everything that defines an environment's motion and its histories (see ``copy_state``).
-    STATE = ("q", "v", "_v_model", "u", "u_cmd", "u_cmd_history", "_queue", "latched")
+    STATE = (
+        "q",
+        "v",
+        "_v_model",
+        "u",
+        "u_cmd",
+        "u_cmd_history",
+        "_queue",
+        "latched",
+        "load",
+        "_gate_history",
+    )
 
     def __init__(
         self,
@@ -281,7 +337,10 @@ class HydraulicPlant:
         self._queue = torch.zeros(count, MAX_ACTION_DELAY_STEPS + 1, 3, device=device)
         self._rows = torch.arange(count, device=device)
         self.latched = torch.zeros(count, 3, dtype=torch.int8, device=device)
-        self.deadband = DeadbandGate(count, device)   # hidden like the valve gain; identity by default
+        self.deadband = DeadbandGate(count, device)  # hidden like the valve gain; identity by default
+        self.load = torch.zeros(count, 3, device=device)
+        self.load_gate = LoadGate(count, device)  # identity until stall torques are set
+        self._gate_history = torch.ones_like(self.model.v_history)  # speed factor of each past step
         self.invalid = torch.zeros(count, dtype=torch.bool, device=device)
         self.limit_hit = self.invalid.clone()
         self.velocity_clipped = self.invalid.clone()
@@ -298,6 +357,9 @@ class HydraulicPlant:
         self._queue[ids] = 0
         self.latched[ids] = 0
         self.deadband.reset(ids)
+        self.load[ids] = 0
+        self.load_gate.reset(ids)
+        self._gate_history[ids] = 1
         self.invalid[ids] = False
         self.limit_hit[ids] = False
         self.velocity_clipped[ids] = False
@@ -312,9 +374,11 @@ class HydraulicPlant:
             getattr(self, name)[ids] = getattr(source, name)[rows]
         for name in DeadbandGate.STATE:
             getattr(self.deadband, name)[ids] = getattr(source.deadband, name)[rows]
+        for name in LoadGate.STATE:
+            getattr(self.load_gate, name)[ids] = getattr(source.load_gate, name)[rows]
         for name in ("q_history", "v_history", "u_history", "primed"):
             getattr(self.model, name)[ids] = getattr(source.model, name)[rows]
-        self.v[ids] = self._v_model[ids] * self.speed_scale[ids]
+        self.v[ids] = self._v_model[ids] * self.speed_scale[ids] * self._gate_history[ids, 0]
         for flag in (self.invalid, self.limit_hit, self.velocity_clipped):
             flag[ids] = False
 
@@ -350,7 +414,10 @@ class HydraulicPlant:
         self.latched[lower] = -1
         self.latched[upper] = 1
         model_velocity[:, :3] = torch.where(self.latched != 0, 0.0, model_velocity[:, :3])
-        velocity = model_velocity * self.speed_scale
+        # The gate scales only the physical motion; the network keeps the free velocity as its history.
+        self._gate_history[:, 1:] = self._gate_history[:, :-1].clone()
+        self._gate_history[:, 0, :3] = self.load_gate(self.load, model_velocity[:, :3], cfg.dt)
+        velocity = model_velocity * self.speed_scale * self._gate_history[:, 0]
         proposed = self.q + cfg.dt * velocity
         self.latched[(proposed[:, :3] < limits[:3, 0]) & (pushing == -1)] = -1
         self.latched[(proposed[:, :3] > limits[:3, 1]) & (pushing == 1)] = 1
@@ -380,17 +447,19 @@ class HydraulicPlant:
         twist = torch.einsum("nij,nj->ni", jacobian[:, :, :3], self.v[:, :3])
         return pose, twist
 
+    def velocity_history(self, ids=slice(None)) -> torch.Tensor:
+        """Physical velocities [rad/s], newest first, aligned with the model's velocity history."""
+        # Model history ends at the previous step's input velocity. Prepend the current velocity.
+        past = self.model.v_history[ids, :-1] * self.speed_scale[ids, None] * self._gate_history[ids, 1:]
+        return torch.cat((self.v[ids, None], past), dim=1)
+
     def observe(self, command: torch.Tensor) -> torch.Tensor:
         """Build causal policy observations; command is [m/s, m/s, rad/s]."""
         from .observations import assemble_observation
 
-        # Model history ends at the previous step's input velocity. Prepend the current velocity.
-        history_v = torch.cat(
-            (self.v[:, None], self.model.v_history[:, :-1] * self.speed_scale[:, None]), dim=1
-        )
         return assemble_observation(
             self.q,
-            history_v,
+            self.velocity_history(),
             self.u_cmd_history,
             self.model.source.u_stride,
             self.kinematics,
