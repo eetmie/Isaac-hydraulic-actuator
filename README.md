@@ -129,4 +129,4 @@ complete V4/V5 fine-tuning recipe. To inspect its options or check the release:
 ```
 
 Development formatting and checks use `pre-commit run --all-files` from this
-repository's root. License: [BSD-3-Clause](LICENSE).
+repository's root. License: [Apache-2.0](LICENSE). Files carrying an Isaac Lab `SPDX-License-Identifier: BSD-3-Clause` header keep that license.
