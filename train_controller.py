@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import sys
 import time
 from dataclasses import asdict
@@ -28,6 +29,136 @@ sys.path.insert(0, str(ROOT))
 
 
 CURRICULUM_REFERENCE_STEPS_KEY = "curriculum_reference_steps"
+
+
+def _jsonable(value):
+    """Convert argparse values and paths into JSON-serializable data."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_jsonable(item) for item in value]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def run_git_state(repo: str | Path | None = None) -> dict:
+    """Best-effort git HEAD and dirty state; each field is ``None`` when git cannot answer."""
+    import subprocess
+
+    root = Path(repo) if repo is not None else ROOT
+    state = {"commit": None, "dirty": None}
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        state["commit"] = commit or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        state["dirty"] = bool(status.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return state
+
+
+def build_run_manifest(
+    log_dir: str | Path,
+    args,
+    contract: dict,
+    *,
+    command: list[str] | None = None,
+    script: str | Path | None = None,
+    git: dict | None = None,
+    evaluation: dict | None = None,
+) -> dict:
+    """Build the JSON-serializable run manifest for a training run."""
+    from hydraulic_controller.core import model_fingerprint, resolve_path, sha256
+
+    directory = Path(log_dir)
+    arguments = vars(args) if hasattr(args, "__dict__") else dict(args)
+    serializable_args = _jsonable(arguments)
+    if evaluation is None:
+        from hydraulic_controller.evaluation import EVALUATION_CONFIG, SCORE_DESCRIPTION, SCORE_KEYS
+
+        interval = int(serializable_args.get("eval_interval", 0) or 0)
+        evaluation = {
+            "enabled": interval > 0,
+            "interval": interval,
+            "config": asdict(EVALUATION_CONFIG),
+            "score_keys": list(SCORE_KEYS),
+            "score_rule": SCORE_DESCRIPTION,
+        }
+    extra_models = {}
+    for model in contract.get("extra_model_paths", []):
+        try:
+            extra_models[model] = model_fingerprint(resolve_path(model))
+        except (OSError, KeyError, ValueError):
+            extra_models[model] = None
+    contract_summary = {
+        key: contract.get(key)
+        for key in (
+            "version",
+            "policy_hz",
+            "tracked_point",
+            "observation_dim",
+            "action_transform",
+            "model_path",
+            "extra_model_paths",
+            "asset_path",
+            "asset_sha256",
+            "governor_joint_speed_margin",
+        )
+        if key in contract
+    }
+    return {
+        "schema": 1,
+        "command": list(command) if command is not None else list(sys.argv),
+        "script": str(Path(script).resolve()) if script is not None else str(Path(__file__).resolve()),
+        "seed": serializable_args.get("seed"),
+        "args": serializable_args,
+        "git": git if git is not None else run_git_state(),
+        "hashes": {
+            "params/env.yaml": sha256(directory / "params/env.yaml"),
+            "params/agent.yaml": sha256(directory / "params/agent.yaml"),
+            "controller_contract.json": sha256(directory / "controller_contract.json"),
+        },
+        "models": {
+            "model_path": contract.get("model_path"),
+            "model_files": contract.get("model_files", {}),
+            "extra_model_files": extra_models,
+            "contract_summary": contract_summary,
+        },
+        "evaluation": evaluation,
+        "completed_iteration": None,
+        "best_checkpoint": None,
+        "best_score": None,
+        "eval_count": 0,
+    }
+
+
+def write_run_manifest(log_dir: str | Path, manifest: dict) -> Path:
+    """Atomically write ``run_manifest.json`` under the run log directory."""
+    directory = Path(log_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "run_manifest.json"
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n")
+    temporary.replace(path)
+    return path
 
 
 def checkpoint_contract(checkpoint: str | Path) -> dict:
@@ -229,6 +360,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--log_dir", type=Path, help="Explicit output directory for an unattended run")
     parser.add_argument("--save_interval", type=int, default=100)
+    parser.add_argument(
+        "--eval_interval",
+        type=int,
+        default=500,
+        help="Evaluate saved checkpoints every N iterations with the deterministic reduced benchmark; 0 disables.",
+    )
     parser.add_argument("--policy_hz", type=int, default=20, help="Policy rate; must divide 100 Hz.")
     parser.add_argument("--rollout_s", type=float, default=1.2, help="PPO rollout length per env [s].")
     parser.add_argument(
@@ -290,6 +427,8 @@ def main() -> int:
         parser.error("--max_seconds must be positive")
     if args.save_interval <= 0:
         parser.error("--save_interval must be positive")
+    if args.eval_interval < 0:
+        parser.error("--eval_interval must be non-negative")
     if args.curriculum_s < 0:
         parser.error("--curriculum_s must be non-negative")
     if args.curriculum_s > 0 and args.max_iterations * args.rollout_s < args.curriculum_s:
@@ -304,6 +443,11 @@ def main() -> int:
 
     from hydraulic_controller.core import model_fingerprint, sha256
     from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller.evaluation import (
+        CheckpointEvaluator,
+        load_best_evaluation,
+        write_evaluation_log,
+    )
 
     actuator_training = None
     if args.actuator_run:
@@ -354,6 +498,8 @@ def main() -> int:
     if actuator_training is not None:
         contract["actuator_training"] = actuator_training
     (log_dir / "controller_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
+    manifest = build_run_manifest(log_dir, args, contract)
+    write_run_manifest(log_dir, manifest)
     print(f"[INFO] Logging to {log_dir}")
     print(
         f"[INFO] {cfg.num_envs} envs at {cfg.policy_hz} Hz, {agent['num_steps_per_env']} steps/env per iteration, "
@@ -363,11 +509,36 @@ def main() -> int:
     class TrainingTimeLimit(Exception):
         pass
 
+    evaluator = CheckpointEvaluator(device=args.device) if args.eval_interval > 0 else None
+    best_entry = load_best_evaluation(log_dir) if evaluator is not None else None
+    evaluated_iterations: set[int] = set()
+    eval_count = 0
+    last_saved = {"path": None, "iteration": None}
+
+    def evaluate_and_record(path: str | Path, iteration: int) -> None:
+        nonlocal best_entry, eval_count
+        assert evaluator is not None
+        result = evaluator.evaluate(path)
+        outcome = write_evaluation_log(log_dir, iteration, result)
+        best_entry = outcome["best"]
+        eval_count += 1
+        evaluated_iterations.add(iteration)
+        best_note = "new best" if outcome["updated"] else "kept best"
+        print(
+            f"[INFO] Evaluated {Path(path).name} in {result['elapsed_s']:.1f} s; "
+            f"score={result['score']['key']} ({best_note})",
+            flush=True,
+        )
+
     class BudgetRunner(OnPolicyRunner):
         def save(self, path, infos=None):
             save_checkpoint(self, env, path, infos)
+            last_saved["path"] = Path(path)
+            last_saved["iteration"] = self.current_learning_iteration
             if args.max_seconds is not None and time.monotonic() - started >= args.max_seconds:
                 raise TrainingTimeLimit
+            if evaluator is not None and self.current_learning_iteration % args.eval_interval == 0:
+                evaluate_and_record(path, self.current_learning_iteration)
 
     runner = BudgetRunner(env, copy.deepcopy(agent), str(log_dir), device=args.device)
     runner.logger.git_status_repos.append(__file__)
@@ -380,18 +551,36 @@ def main() -> int:
         reason = "time_budget"
         runner.logger.stop_logging_writer()
         print("[INFO] Time budget reached; checkpoint and optimizer saved", flush=True)
-    (log_dir / "training_result.json").write_text(
-        json.dumps(
-            {
-                "reason": reason,
-                "iteration": runner.current_learning_iteration,
-                "elapsed_s": time.monotonic() - started,
-                "checkpoint": str((log_dir / f"model_{runner.current_learning_iteration}.pt").resolve()),
-            },
-            indent=2,
-        )
-        + "\n"
+    if evaluator is not None:
+        final_path, final_iteration = last_saved["path"], last_saved["iteration"]
+        if final_path is None:
+            candidate = log_dir / f"model_{runner.current_learning_iteration}.pt"
+            if candidate.is_file():
+                final_path, final_iteration = candidate, runner.current_learning_iteration
+        if final_path is not None and final_iteration not in evaluated_iterations:
+            evaluate_and_record(final_path, final_iteration)
+    elapsed_s = time.monotonic() - started
+    result = {
+        "reason": reason,
+        "iteration": runner.current_learning_iteration,
+        "elapsed_s": elapsed_s,
+        "checkpoint": str((log_dir / f"model_{runner.current_learning_iteration}.pt").resolve()),
+        "best_checkpoint": best_entry["checkpoint"] if best_entry is not None else None,
+        "best_score": best_entry["score"] if best_entry is not None else None,
+        "eval_count": eval_count,
+    }
+    (log_dir / "training_result.json").write_text(json.dumps(result, indent=2) + "\n")
+    manifest.update(
+        {
+            "completed_iteration": runner.current_learning_iteration,
+            "reason": reason,
+            "elapsed_s": elapsed_s,
+            "best_checkpoint": result["best_checkpoint"],
+            "best_score": result["best_score"],
+            "eval_count": eval_count,
+        }
     )
+    write_run_manifest(log_dir, manifest)
     return 0
 
 
