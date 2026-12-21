@@ -152,9 +152,11 @@ class HydraulicActuatorNet:
             ((self.hist_qdot - 1) * self.qdot_stride + 1, self.num_joints), dtype=np.float32
         )
         self._u_buf = np.zeros(((self.hist_u - 1) * self.u_stride + 1, self.num_commands), dtype=np.float32)
-        # Zero is not a valid pose, so the position buffer is seeded from the first
-        # observation rather than from reset(). Training pads history by repeating the
-        # first row (see make_history_matrix), so this matches what the net saw.
+        # Zero is not a valid pose, so reset() leaves the position buffer unprimed and
+        # the first observation is repeated into every position history tap. Velocity
+        # and command histories are zero-padded before the first sample, and training
+        # now trains against those same zero-padded startup histories, so reset() and
+        # the first predict_velocity() call match the training feature layout.
         self._q_primed = False
 
         if sim_dt is not None and abs(float(sim_dt) - self.dt) > 1e-4:

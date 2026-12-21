@@ -28,6 +28,7 @@ from training.train_slew import (
     WARM,
     Slew,
     SlewSegment,
+    features,
     load,
     main,
     save,
@@ -37,6 +38,16 @@ from training.train_slew import (
     window_summary,
     windows,
 )
+
+
+def _shipped_slew_model():
+    folder = ROOT / "models/model_slew"
+    model = Slew([64, 64], np.zeros((2, HV + HU), np.float32), np.zeros((2, 1), np.float32), "cpu")
+    model.net.load_state_dict(torch.load(folder / "mlp_state_dict.pt", weights_only=True))
+    model.xm, model.xs, model.ym, model.ys = (
+        torch.tensor(np.load(folder / f"{n}.npy")).float() for n in ("x_mean", "x_std", "y_mean", "y_std")
+    )
+    return folder, model
 
 
 def _sha(path):
@@ -160,13 +171,8 @@ def _tamper_prepared_chunk(out, split, name, updates, row_updates=None):
 
 
 def test_training_rollout_matches_the_runtime_on_the_shipped_model():
-    folder = ROOT / "models/model_slew"
+    folder, model = _shipped_slew_model()
     runtime = HydraulicActuatorNet(folder, device="cpu", sim_dt=0.01)
-    model = Slew([64, 64], np.zeros((2, HV + HU), np.float32), np.zeros((2, 1), np.float32), "cpu")
-    model.net.load_state_dict(torch.load(folder / "mlp_state_dict.pt", weights_only=True))
-    model.xm, model.xs, model.ym, model.ys = (
-        torch.tensor(np.load(folder / f"{n}.npy")).float() for n in ("x_mean", "x_std", "y_mean", "y_std")
-    )
     u = np.clip(np.cumsum(np.random.default_rng(0).normal(0, 0.05, 400)), -1, 1).astype(np.float32)
     v, q, expected = np.zeros(1, np.float32), np.zeros(1, np.float32), []
     for k in range(len(u)):
@@ -178,6 +184,51 @@ def test_training_rollout_matches_the_runtime_on_the_shipped_model():
             torch.zeros(1, HV), torch.tensor(np.r_[np.zeros(WARM, np.float32), u])[None], len(u)
         )
     np.testing.assert_allclose(got[0].numpy(), expected, atol=1e-5)
+
+
+def test_features_zero_pads_startup_history_and_matches_runtime_first_step():
+    folder, model = _shipped_slew_model()
+    runtime = HydraulicActuatorNet(folder, device="cpu", sim_dt=0.01)
+    rng = np.random.default_rng(5)
+    v = rng.normal(0, 0.1, 8).astype(np.float32)
+    u = rng.uniform(-0.5, 0.5, 8).astype(np.float32)
+    feature = features(v, u, 0)
+    expected = np.r_[v[0], np.zeros(HV - 1, np.float32), u[0], np.zeros(HU - 1, np.float32)]
+    np.testing.assert_array_equal(feature, expected)
+    np.testing.assert_array_equal(features(v, u, np.arange(3))[0], feature)
+    np.testing.assert_array_equal(features(v, u, 1)[:HV], np.r_[v[1], v[0], np.zeros(HV - 2, np.float32)])
+    runtime.reset()
+    actual = runtime.predict_velocity(np.zeros(1, np.float32), v[0:1], u[0:1])[0]
+    with torch.no_grad():
+        predicted = (torch.tensor(v[0:1]) + model.delta(torch.from_numpy(feature)[None]))[0].item()
+    np.testing.assert_allclose(predicted, actual, atol=1e-5)
+
+
+def test_windows_starting_at_zero_match_runtime_from_reset():
+    folder, model = _shipped_slew_model()
+    runtime = HydraulicActuatorNet(folder, device="cpu", sim_dt=0.01)
+    segment = _segment("rec_start", "start", FIT_LENGTH + 1, split="train", seed=6)
+    h, us, target = windows([segment], FIT_LENGTH, FIT_STRIDE, "cpu")
+    assert h.shape == (1, HV)
+    assert us.shape == (1, WARM + FIT_LENGTH)
+    assert target.shape == (1, FIT_LENGTH)
+    expected_h = np.r_[segment.v[0], np.zeros(HV - 1, np.float32)]
+    expected_u = np.r_[np.zeros(WARM, np.float32), segment.u[:FIT_LENGTH]]
+    np.testing.assert_array_equal(h[0].numpy(), expected_h)
+    np.testing.assert_array_equal(us[0].numpy(), expected_u)
+    np.testing.assert_array_equal(target[0].numpy(), segment.v[1 : FIT_LENGTH + 1])
+    runtime.reset()
+    p = segment.v[0:1].astype(np.float32)
+    q = np.zeros(1, np.float32)
+    expected = []
+    for k in range(FIT_LENGTH):
+        p_next = runtime.predict_velocity(q, p, segment.u[k : k + 1])
+        q = q + 0.01 * p_next
+        expected.append(p_next[0])
+        p = p_next
+    with torch.no_grad():
+        got = model.rollout(h, us, FIT_LENGTH)[0]
+    np.testing.assert_allclose(got.numpy(), expected, atol=1e-5)
 
 
 def test_load_returns_grouped_segments_and_derives_velocity(tmp_path):
@@ -338,23 +389,24 @@ def test_load_closes_npz_handles_and_keeps_arrays(tmp_path):
 
 
 def test_window_counts_report_per_recording_chunk_and_match_windows():
+    rows_a1, rows_a2, rows_b1 = MIN_EVAL_ROWS, MIN_EVAL_ROWS + EVAL_STRIDE, MIN_EVAL_ROWS - 1
     segments = [
-        _segment("rec_a", "a1", MIN_EVAL_ROWS, split="dev"),
-        _segment("rec_a", "a2", MIN_EVAL_ROWS + EVAL_STRIDE, split="dev"),
-        _segment("rec_b", "b1", MIN_EVAL_ROWS - 1, split="dev"),
+        _segment("rec_a", "a1", rows_a1, split="dev"),
+        _segment("rec_a", "a2", rows_a2, split="dev"),
+        _segment("rec_b", "b1", rows_b1, split="dev"),
     ]
     assert window_counts(segments, EVAL_LENGTH, EVAL_STRIDE) == [1, 2, 0]
     assert window_counts([(s.v, s.u) for s in segments[:2]], EVAL_LENGTH, EVAL_STRIDE) == [1, 2]
     summary = window_summary(segments, EVAL_LENGTH, EVAL_STRIDE)
     assert summary["chunks"] == 3
-    assert summary["rows"] == 1062 + 1312 + 1061
+    assert summary["rows"] == rows_a1 + rows_a2 + rows_b1
     assert summary["windows"] == 3
     assert summary["recordings"]["rec_a"] == {
-        "rows": 1062 + 1312,
+        "rows": rows_a1 + rows_a2,
         "windows": 3,
         "chunks": [
-            {"chunk": "a1", "rows": 1062, "windows": 1},
-            {"chunk": "a2", "rows": 1312, "windows": 2},
+            {"chunk": "a1", "rows": rows_a1, "windows": 1},
+            {"chunk": "a2", "rows": rows_a2, "windows": 2},
         ],
     }
     assert summary["recordings"]["rec_b"]["windows"] == 0
@@ -375,11 +427,12 @@ def test_train_rejects_empty_and_short_splits_with_clear_errors():
     with pytest.raises(ValueError, match="dev_short") as exc:
         train([train_segment], [dev_ok, dev_short], _train_args())
     message = str(exc.value)
-    assert "1061" in message and str(MIN_EVAL_ROWS) in message
+    assert str(MIN_EVAL_ROWS - 1) in message and str(MIN_EVAL_ROWS) in message
     assert "dev_ok" not in message
-    too_short_train = _segment("r_train", "train_short", WARM + FIT_LENGTH + 1, split="train")
-    with pytest.raises(ValueError, match="Train split yields no free-run windows"):
+    too_short_train = _segment("r_train", "train_short", FIT_LENGTH, split="train")
+    with pytest.raises(ValueError, match="Train split yields no free-run windows") as train_exc:
         train([too_short_train], [dev_ok], _train_args())
+    assert str(FIT_LENGTH + 1) in str(train_exc.value)
 
 
 def test_train_uses_provided_dev_split_for_selection(monkeypatch):

@@ -90,6 +90,20 @@ class Predictor:
         return vh[:, 0] + self.net((x - src._x_mean) / src._x_std) * src._y_std + src._y_mean
 
 
+def _padded_histories(values, ids, starts, taps):
+    """Gather ``values[ids[:, None] - taps]``, zero-padding taps before each chunk start.
+
+    ``starts`` are the flattened per-chunk start offsets for ``values``. Padding against the
+    owning chunk's start keeps history taps from leaking across chunk boundaries while including
+    startup rows whose earlier velocity/command history was zero at runtime reset.
+    """
+    starts = torch.as_tensor(starts, device=ids.device)
+    chunk_start = starts[torch.searchsorted(starts, ids, right=True) - 1]
+    rows = ids[:, None] - taps
+    valid = rows >= chunk_start[:, None]
+    return values[rows.clamp_min(0)].masked_fill(~valid.unsqueeze(-1), 0.0)
+
+
 def stratified_cases(chunks, count, start=200, stride=2000):
     """Deterministically sample synthetic rest/stop cases round-robin across chunks.
 
@@ -295,17 +309,18 @@ def init_scratch(p, chunks, args):
         return torch.tensor(np.concatenate([c[key] for c in chunks]), device=device)
 
     q, v, u = tensor("q"), tensor("target_v"), tensor("u")
-    legal, offset = [], 0
+    legal, starts, offset = [], [], 0
     for c in chunks:
-        legal.extend(range(offset + 61, offset + len(c["q"]) - 1))
+        starts.append(offset)
+        legal.extend(range(offset, offset + len(c["q"]) - 1))
         offset += len(c["q"])
     legal = torch.tensor(legal, device=device)
     taps_v, taps_u = torch.arange(41, device=device), torch.arange(61, device=device)
 
     def batch(ids):
-        x = torch.cat(
-            (q[ids], v[ids[:, None] - taps_v].flatten(1), u[ids[:, None] - taps_u][:, ::3].flatten(1)), 1
-        )
+        vh = _padded_histories(v, ids, starts, taps_v)
+        uh = _padded_histories(u, ids, starts, taps_u)
+        x = torch.cat((q[ids], vh.flatten(1), uh[:, ::3].flatten(1)), 1)
         return x, v[ids + 1] - v[ids]
 
     sample = legal[torch.randperm(len(legal), device=device)[:200_000]]
@@ -431,9 +446,10 @@ def train(args):
         return torch.tensor(np.concatenate([c[key] for c in chunks]), device=args.device)
 
     q, v, target_q, target_v, u = [tensor(k) for k in ("q", "v", "target_q", "target_v", "u")]
-    legal, offset = [], 0
+    legal, starts, offset = [], [], 0
     for c in chunks:
-        legal.extend(range(offset + 61, offset + len(c["q"]) - args.horizon - 1))
+        starts.append(offset)
+        legal.extend(range(offset, offset + len(c["q"]) - args.horizon - 1))
         offset += len(c["q"])
     legal = torch.tensor(legal, device=args.device)
     scale = target_v.std(0).clamp_min(0.003)
@@ -445,10 +461,10 @@ def train(args):
     for step in range(1, args.steps + 1):
         ids = legal[torch.randint(len(legal), (args.batch,), device=args.device)]
         qc = q[ids]
-        vh = v[ids[:, None] - taps_v]
+        vh = _padded_histories(v, ids, starts, taps_v)
         loss = torch.zeros((), device=args.device)
         for k in range(args.horizon):
-            uh = u[ids[:, None] + k - taps_u]
+            uh = _padded_histories(u, ids + k, starts, taps_u)
             vn = p.next_velocity(qc, vh, uh)
             qc = qc + 0.01 * vn
             loss = loss + torch.nn.functional.smooth_l1_loss(vn / scale, target_v[ids + k + 1] / scale)

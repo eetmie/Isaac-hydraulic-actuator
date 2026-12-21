@@ -3,11 +3,13 @@
 Uses the frozen recording/collection-group split and verified chunks from ``training.prepare``.
 The train and dev splits are disjoint groups (no per-chunk temporal tail holdout); the dev split
 drives checkpoint selection and every dev chunk must be long enough for the 10 s free-run
-evaluation horizon (``WARM + 1000 + 2`` rows). The test split is reported but not used for
-selection. Input: the last 11 base gyro-z rates and the last 21 slew commands (every 3rd sample,
-0.6 s), newest first. Target: the next rate minus the current one. Heading is not an input, so the
-model is the same at every slew angle. Gyro rates are read from each recording's IMU file in the
-dataset root recorded by the prepared split manifest.
+evaluation horizon (``EVAL_LENGTH + 1`` rows). The test split is reported but not used for
+selection. Free-run windows start at chunk index 0 as well, with zero-padded velocity and command
+history before index 0, so a startup window matches a runtime rollout from reset. Input: the last
+11 base gyro-z rates and the last 21 slew commands (every 3rd sample, 0.6 s), newest first,
+zero-padded before index 0. Target: the next rate minus the current one. Heading is not an input,
+so the model is the same at every slew angle. Gyro rates are read from each recording's IMU file
+in the dataset root recorded by the prepared split manifest.
 
     uv run --project ../.. python -m training.prepare --out runs/booms
     uv run --project ../.. python -m training.train_slew --prepared runs/booms --out runs/slew
@@ -35,9 +37,9 @@ from actuators.hydraulic_actuator import MLP
 
 ROOT = Path(__file__).resolve().parents[1]
 HV, HU, STRIDE = 11, 21, 3  # gyro taps, command taps, command stride
-WARM = (HU - 1) * STRIDE  # samples of history before the first prediction
+WARM = (HU - 1) * STRIDE  # command-history prefix samples before each window's first step
 EVAL_LENGTH, EVAL_STRIDE = 1000, 250  # 10 s free-run development horizon
-MIN_EVAL_ROWS = WARM + EVAL_LENGTH + 2  # minimum rows for one dev window
+MIN_EVAL_ROWS = EVAL_LENGTH + 1  # minimum rows for one dev window starting at index 0
 FIT_LENGTH, FIT_STRIDE = 100, 7  # 1 s free-run windows for fine-tuning
 REST_LIMIT = 1e-3  # rad/s after 10 s at zero command from rest
 SPLITS = ("train", "dev", "test")
@@ -189,10 +191,31 @@ def load(prepared: Path, dataset: Path | None = None) -> dict[str, list[SlewSegm
 
 
 def features(v, u, k):
-    """Rows for indices k: [v[k], ..., v[k-10], u[k], u[k-3], ..., u[k-60]] (runtime order)."""
-    return np.concatenate(
-        [np.stack([v[k - i] for i in range(HV)], 1), np.stack([u[k - i * STRIDE] for i in range(HU)], 1)], 1
+    """Feature rows for indices ``k >= 0`` in runtime order.
+
+    Each row is ``[v[k], ..., v[k-10], u[k], u[k-3], ..., u[k-60]]`` with taps before index 0
+    zero-padded, matching the runtime reset buffers. ``k`` may be a scalar or an integer array.
+    """
+    k = np.asarray(k, dtype=np.int64)
+    scalar = k.ndim == 0
+    k = np.atleast_1d(k)
+    if np.any(k < 0):
+        raise ValueError("features indices must be >= 0")
+    v, u = np.asarray(v), np.asarray(u)
+
+    def taps(values, offsets):
+        valid = offsets >= 0
+        gathered = values[np.where(valid, offsets, 0)]
+        return np.where(valid, gathered, np.zeros_like(gathered))
+
+    rows = np.concatenate(
+        (
+            taps(v, k[:, None] - np.arange(HV, dtype=np.int64)[None, :]),
+            taps(u, k[:, None] - np.arange(HU, dtype=np.int64)[None, :] * STRIDE),
+        ),
+        axis=1,
     )
+    return rows[0] if scalar else rows
 
 
 class Slew:
@@ -239,7 +262,7 @@ def _segment_arrays(segments):
 
 
 def _window_starts(rows, length, stride):
-    return range(WARM, rows - length - 1, stride)
+    return range(0, rows - length, stride)
 
 
 def window_counts(segments, length, stride):
@@ -274,17 +297,37 @@ def window_summary(segments, length, stride):
     }
 
 
+def _velocity_histories(v, starts):
+    offsets = starts[:, None] - np.arange(HV)[None, :]
+    valid = offsets >= 0
+    gathered = v[np.where(valid, offsets, 0)]
+    return np.where(valid, gathered, np.zeros_like(gathered))
+
+
+def _command_windows(u, starts, length):
+    offsets = starts[:, None] + np.arange(WARM + length)[None, :] - WARM
+    valid = offsets >= 0
+    gathered = u[np.where(valid, offsets, 0)]
+    return np.where(valid, gathered, np.zeros_like(gathered))
+
+
 def windows(segments, length, stride, device):
-    """Free-run windows: (true history, commands, true future velocities) as tensors."""
+    """Free-run windows: (true history, commands, true future velocities) as tensors.
+
+    Windows start at index 0 as well; velocity taps and the command-history prefix before index 0
+    are zero-padded so the first window matches a rollout from runtime reset.
+    """
     h, us, t = [], [], []
     for v, u in _segment_arrays(segments):
-        for s in _window_starts(len(v), length, stride):
-            h.append(v[s - np.arange(HV)])
-            us.append(u[s - WARM : s + length])
-            t.append(v[s + 1 : s + length + 1])
+        starts = np.fromiter(_window_starts(len(v), length, stride), dtype=np.int64)
+        if starts.size == 0:
+            continue
+        h.append(_velocity_histories(v, starts))
+        us.append(_command_windows(u, starts, length))
+        t.append(v[starts[:, None] + 1 + np.arange(length)[None, :]])
     if not h:
         raise ValueError(f"No free-run windows at length={length}, stride={stride}")
-    return [torch.tensor(np.stack(a), device=device) for a in (h, us, t)]
+    return [torch.tensor(np.concatenate(a), device=device) for a in (h, us, t)]
 
 
 def path_error(model, wins):
@@ -323,7 +366,7 @@ def _validate_splits(train_segments, dev_segments):
         )
         raise ValueError(
             f"Train split yields no free-run windows at length={FIT_LENGTH}, stride={FIT_STRIDE}; "
-            f"chunks must have at least {WARM + FIT_LENGTH + 2} rows ({details})"
+            f"chunks must have at least {FIT_LENGTH + 1} rows ({details})"
         )
     dev_pairs = list(_segment_arrays(dev_segments))
     dev_counts = window_counts(dev_segments, EVAL_LENGTH, EVAL_STRIDE)
@@ -382,7 +425,7 @@ def train(train_segments, dev_segments, args):
         raise ValueError("eval_every must be a positive integer")
     torch.manual_seed(args.seed)
     pairs = list(_segment_arrays(train_segments))
-    k = [np.arange(WARM, len(v) - 1) for v, _ in pairs]
+    k = [np.arange(len(v) - 1) for v, _ in pairs]
     x = np.concatenate([features(v, u, i) for (v, u), i in zip(pairs, k)])
     y = np.concatenate([(v[i + 1] - v[i])[:, None] for (v, _), i in zip(pairs, k)])
     model = Slew(args.hidden, x, y, args.device)
