@@ -77,11 +77,60 @@ def load_chunks(out, split):
     return chunks
 
 
+CANONICAL_BOOMS_HISTORY = (1, 41, 1, 21, 3)
+CANONICAL_BOOMS_JOINTS = 4
+CANONICAL_BOOMS_COMMANDS = 3
+CANONICAL_BOOMS_IN_DIM = CANONICAL_BOOMS_JOINTS + 41 * CANONICAL_BOOMS_JOINTS + 21 * CANONICAL_BOOMS_COMMANDS
+CANONICAL_BOOMS_OUT_DIM = CANONICAL_BOOMS_JOINTS
+
+
 class Predictor:
     def __init__(self, path, device):
         src = HydraulicActuatorNet(path, device=device, sim_dt=0.01)
-        if (src.hist_q, src.hist_qdot, src.qdot_stride, src.hist_u, src.u_stride) != (1, 41, 1, 21, 3):
-            raise ValueError("Canonical actuator training requires the actuator history contract")
+        history = (src.hist_q, src.hist_qdot, src.qdot_stride, src.hist_u, src.u_stride)
+        if history != CANONICAL_BOOMS_HISTORY:
+            raise ValueError(
+                f"Canonical actuator training requires the actuator history contract "
+                f"{CANONICAL_BOOMS_HISTORY}, got {history}"
+            )
+        if src.target_mode != "delta_velocity":
+            raise ValueError(
+                f"Canonical actuator training requires target_mode='delta_velocity', got {src.target_mode!r}"
+            )
+        if not src._has_q:
+            raise ValueError("Canonical actuator training requires include_q=True")
+        if src.num_joints != CANONICAL_BOOMS_JOINTS:
+            raise ValueError(
+                f"Canonical actuator training requires {CANONICAL_BOOMS_JOINTS} joints, got {src.num_joints}"
+            )
+        if src.num_commands != CANONICAL_BOOMS_COMMANDS:
+            raise ValueError(
+                f"Canonical actuator training requires {CANONICAL_BOOMS_COMMANDS} commands, "
+                f"got {src.num_commands}"
+            )
+        if src._x_mean.numel() != CANONICAL_BOOMS_IN_DIM or src._x_std.numel() != CANONICAL_BOOMS_IN_DIM:
+            raise ValueError(
+                f"Canonical actuator training requires {CANONICAL_BOOMS_IN_DIM}-wide input "
+                f"normalizers, got x_mean={src._x_mean.numel()}, x_std={src._x_std.numel()}"
+            )
+        if src._y_mean.numel() != CANONICAL_BOOMS_OUT_DIM or src._y_std.numel() != CANONICAL_BOOMS_OUT_DIM:
+            raise ValueError(
+                f"Canonical actuator training requires {CANONICAL_BOOMS_OUT_DIM}-wide output "
+                f"normalizers, got y_mean={src._y_mean.numel()}, y_std={src._y_std.numel()}"
+            )
+        net = src._model.net
+        in_dim = net[0].in_features
+        out_dim = net[-1].out_features
+        if (
+            in_dim != CANONICAL_BOOMS_IN_DIM
+            or out_dim != CANONICAL_BOOMS_OUT_DIM
+            or out_dim != src.num_joints
+        ):
+            raise ValueError(
+                f"Canonical actuator training requires model dimensions in={CANONICAL_BOOMS_IN_DIM}, "
+                f"out={CANONICAL_BOOMS_OUT_DIM}, got in={in_dim}, out={out_dim}, "
+                f"joints={src.num_joints}"
+            )
         self.src, self.net = src, src._model
 
     def next_velocity(self, q, vh, uh):

@@ -129,15 +129,27 @@ class HydraulicActuatorNet:
                 f"Model output width {out_dim} does not match its {self.num_joints} velocity columns"
             )
 
-        self._x_mean = torch.from_numpy(np.load(model_dir / "x_mean.npy")).float().to(device)
-        self._x_std = torch.from_numpy(np.load(model_dir / "x_std.npy")).float().to(device)
-        self._y_mean = torch.from_numpy(np.load(model_dir / "y_mean.npy")).float().to(device)
-        self._y_std = torch.from_numpy(np.load(model_dir / "y_std.npy")).float().to(device)
+        def load_normalizer(name: str, dim: int, *, strictly_positive: bool = False) -> torch.Tensor:
+            array = torch.from_numpy(np.load(model_dir / f"{name}.npy")).float()
+            if array.ndim != 1 or array.shape[0] != dim:
+                raise ValueError(
+                    f"Normalizer {name} must be 1-D with shape ({dim},), got shape {tuple(array.shape)}"
+                )
+            if not bool(torch.isfinite(array).all()):
+                raise ValueError(
+                    f"Normalizer {name} shape {tuple(array.shape)} must contain only finite values"
+                )
+            if strictly_positive and not bool((array > 0).all()):
+                raise ValueError(
+                    f"Normalizer {name} shape {tuple(array.shape)} must be strictly positive, "
+                    f"got minimum {array.min().item():.6g}"
+                )
+            return array.to(device)
 
-        if self._x_mean.numel() != in_dim:
-            raise ValueError(
-                f"Normalizer input dim mismatch: model expects {in_dim}, x_mean has {self._x_mean.numel()}"
-            )
+        self._x_mean = load_normalizer("x_mean", in_dim)
+        self._x_std = load_normalizer("x_std", in_dim, strictly_positive=True)
+        self._y_mean = load_normalizer("y_mean", out_dim)
+        self._y_std = load_normalizer("y_std", out_dim, strictly_positive=True)
 
         self._model = MLP(in_dim, out_dim, hidden, activation).to(device)
         weights_path = Path(weights) if weights is not None else model_dir / "mlp_state_dict.pt"
