@@ -42,26 +42,45 @@ DEFAULT_SPEED_MM_S = 30.0
 
 
 def selected_speed(checkpoint: Path, requested: float | None, result_dir: Path) -> float:
-    """Return the cruise speed [m/s]: an override, else 30 mm/s.
+    """Return the cruise speed [m/s]: an explicit override, else a matching benchmark recommendation.
 
-    A benchmark result tied to this exact checkpoint is only reported, not applied. Results are looked up in
-    ``result_dir`` and in ``benchmark_<checkpoint stem>`` next to the checkpoint.
+    An explicit ``requested`` value must be finite and within 1..120 mm/s. Otherwise a
+    ``best_speed.json`` tied to this exact checkpoint is searched for in ``result_dir`` and in
+    ``benchmark_<checkpoint stem>`` next to the checkpoint; the first valid recommendation is
+    applied, and malformed or invalid results are warned about before continuing the search.
+    With no usable recommendation the default 30 mm/s is returned.
     """
     if requested is not None:
         if not math.isfinite(requested) or not 1 <= requested <= 120:
-            raise ValueError("--speed-mm-s must be between 1 and 120")
+            raise ValueError("--speed-mm-s must be a finite value between 1 and 120")
         return requested / 1000.0
     from hydraulic_controller.core import sha256
 
+    checkpoint_hash = sha256(checkpoint)
     for directory in (result_dir, checkpoint.parent / f"benchmark_{checkpoint.stem}"):
         result = directory / "best_speed.json"
         if not result.is_file():
             continue
-        metadata = json.loads(result.read_text())
-        if metadata.get("checkpoint_sha256") == sha256(checkpoint):
-            recommended = float(metadata["recommended_speed_mm_s"])
-            print(f"[INFO] Benchmark recommends {recommended:g} mm/s (--speed-mm-s {recommended:g})")
-            break
+        try:
+            metadata = json.loads(result.read_text())
+            if not isinstance(metadata, dict):
+                raise ValueError("expected a JSON object")
+            if "checkpoint_sha256" not in metadata:
+                raise KeyError("checkpoint_sha256")
+            if metadata["checkpoint_sha256"] != checkpoint_hash:
+                continue
+            value = metadata["recommended_speed_mm_s"]
+            if isinstance(value, bool):
+                raise TypeError("recommended speed must be a number")
+            recommended = float(value)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"[WARN] Ignoring invalid benchmark result {result}: {error}")
+            continue
+        if not math.isfinite(recommended) or not 1 <= recommended <= 120:
+            print(f"[WARN] Ignoring out-of-range benchmark recommendation {recommended!r} mm/s in {result}")
+            continue
+        print(f"[INFO] Using benchmark recommended speed {recommended:g} mm/s (--speed-mm-s {recommended:g})")
+        return recommended / 1000.0
     return DEFAULT_SPEED_MM_S / 1000.0
 
 
@@ -287,7 +306,7 @@ def entrypoint() -> int:
     parser.add_argument(
         "--speed-mm-s",
         type=float,
-        help=f"Cruise speed in mm/s; default {DEFAULT_SPEED_MM_S:g}. In draw mode, the initial value of the window's slider",
+        help=f"Cruise speed in mm/s (finite, 1..120); default {DEFAULT_SPEED_MM_S:g} or the matching benchmark recommendation. In draw mode, the initial value of the window's slider",
     )
     parser.add_argument("--kp", type=float, default=3.0, help="Position loop gain for draw/circle [1/s]")
     parser.add_argument(
