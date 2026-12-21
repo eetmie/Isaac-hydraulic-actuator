@@ -8,6 +8,7 @@ are converted to pivot commands by the runtime before reaching the policy.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -123,8 +124,12 @@ class HydraulicControlEnvCfg:
     randomize: bool = True
     valve_gain_range: tuple[float, float] = (0.9, 1.1)
     valve_offset_max: float = 0.02
+    # Disabled default (1, 1); opt in via --set joint_speed_scale_range=[0.8,1.2] to randomize per-episode speed.
     joint_speed_scale_range: tuple[float, float] = (1.0, 1.0)
     action_delay_max_steps: int = 2
+    # noise_* feed the simple non-gyro noise path (gyro_observations=False), added to HydraulicPlant.observe.
+    # With gyro_observations=True, SensorObservation instead uses gyro_noise_std, gyro_bias_max, noise_q (as
+    # angle_buffer / angle noise) and sensor_delay_max_steps; noise_v, noise_pose and noise_twist are then inert.
     noise_q: float = 0.003
     noise_v: float = 0.02
     noise_pose: float = 0.002
@@ -134,8 +139,9 @@ class HydraulicControlEnvCfg:
     gyro_bias_max: float = 0.003
     sensor_delay_max_steps: int = 2
     # Closed-to-open spool dead time (core.DeadbandGate) per actuator model, in model order (model_path, then
-    # extra_model_paths): [[boom -, +], [arm -, +], [bucket -, +]] 100 Hz ticks. Empty = off. Each episode adds
-    # a uniform integer in [-deadband_jitter_steps, +deadband_jitter_steps], floored at 0.
+    # extra_model_paths): [[boom -, +], [arm -, +], [bucket -, +]] 100 Hz ticks. Empty = off (default); enable
+    # measured ticks via --set deadband_ticks=... Each episode adds a uniform integer in
+    # [-deadband_jitter_steps, +deadband_jitter_steps], floored at 0.
     deadband_ticks: tuple = ()
     deadband_jitter_steps: int = 0
 
@@ -148,19 +154,101 @@ class HydraulicControlEnvCfg:
         )
 
 
+def _validate_cfg(cfg: HydraulicControlEnvCfg) -> None:
+    """Reject invalid configuration before any kinematics, actuator model or plant is loaded."""
+
+    def number(name: str, value, *, positive: bool = False, nonnegative: bool = False) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        if positive and value <= 0:
+            raise ValueError(f"{name} must be positive")
+        if nonnegative and value < 0:
+            raise ValueError(f"{name} must be nonnegative")
+        return float(value)
+
+    def pair(
+        name: str,
+        value,
+        *,
+        positive: bool = False,
+        nonnegative: bool = False,
+        ordered: bool = True,
+    ) -> tuple[float, float]:
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError(f"{name} must be a pair of two values")
+        low = number(f"{name}[0]", value[0], positive=positive, nonnegative=nonnegative)
+        high = number(f"{name}[1]", value[1], positive=positive, nonnegative=nonnegative)
+        if ordered and low > high:
+            raise ValueError(f"{name} must be ordered (low <= high)")
+        return low, high
+
+    def probability(name: str) -> None:
+        value = number(name, getattr(cfg, name))
+        if not 0 <= value <= 1:
+            raise ValueError(f"{name} must be a probability in [0, 1]")
+
+    def integer(name: str, value, *, minimum: int) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValueError(f"{name} must be an integer >= {minimum}")
+
+    number("speed_max", cfg.speed_max, positive=True)
+    speed_min = number("speed_min", cfg.speed_min, nonnegative=True)
+    if speed_min > cfg.speed_max:
+        raise ValueError("speed_min must be <= speed_max")
+    number("pitch_rate_max", cfg.pitch_rate_max, positive=True)
+    number("episode_length_s", cfg.episode_length_s, positive=True)
+    for name in (
+        "zero_speed_prob",
+        "zero_pitch_rate_prob",
+        "command_step_prob",
+        "uniform_mix_prob",
+        "over_limit_prob",
+        "pose_priority_resample_prob",
+        "motion_start_prob",
+    ):
+        probability(name)
+    hold_low, _ = pair("command_hold_s", cfg.command_hold_s, positive=True)
+    number("valve_offset_max", cfg.valve_offset_max, nonnegative=True)
+    pair("valve_gain_range", cfg.valve_gain_range)
+    pair("achievable_fraction", cfg.achievable_fraction)
+    pair("over_limit_fraction", cfg.over_limit_fraction)
+    pair("joint_speed_scale_range", cfg.joint_speed_scale_range, positive=True)
+    for name in ("reset_joint_margin", "reset_pitch_std", "governor_joint_speed_margin"):
+        number(name, getattr(cfg, name), nonnegative=True)
+    if cfg.motion_start_prob > 0:
+        for name in ("motion_pool_size", "motion_pool_refresh_steps"):
+            integer(name, getattr(cfg, name), minimum=1)
+    integer("deadband_jitter_steps", cfg.deadband_jitter_steps, minimum=0)
+    pair("track_sigma", cfg.track_sigma, positive=True, ordered=False)
+    pair("angular_sigma", cfg.angular_sigma, positive=True, ordered=False)
+    pair("action_rate_scale", cfg.action_rate_scale, nonnegative=True, ordered=False)
+    for name in ("linear_accel", "angular_accel"):
+        number(name, getattr(cfg, name), nonnegative=True)
+    for name in ("noise_q", "noise_v", "noise_pose", "noise_twist", "gyro_noise_std", "gyro_bias_max"):
+        number(name, getattr(cfg, name), nonnegative=True)
+    integer("action_delay_max_steps", cfg.action_delay_max_steps, minimum=0)
+    if cfg.action_delay_max_steps > MAX_ACTION_DELAY_STEPS:
+        raise ValueError(f"action_delay_max_steps must be <= {MAX_ACTION_DELAY_STEPS}")
+    integer("sensor_delay_max_steps", cfg.sensor_delay_max_steps, minimum=0)
+    if cfg.sensor_delay_max_steps > 10:
+        raise ValueError("sensor_delay_max_steps must be <= 10")
+    integer("lookahead_steps", cfg.lookahead_steps, minimum=0)
+    if cfg.lookahead_steps / cfg.policy_hz >= hold_low:
+        raise ValueError("lookahead_steps must span less than the shortest command hold")
+    if cfg.deadband_ticks:
+        try:
+            table = torch.tensor(cfg.deadband_ticks)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            raise ValueError("deadband_ticks needs one [[-, +]] * 3 table per actuator model") from exc
+        if tuple(table.shape) != (1 + len(cfg.extra_model_paths), 3, 2):
+            raise ValueError("deadband_ticks needs one [[-, +]] * 3 table per actuator model")
+
+
 class HydraulicControlEnv(VecEnv):
     """RSL-RL vectorized environment around :class:`HydraulicPlant`."""
 
     def __init__(self, cfg: HydraulicControlEnvCfg):
-        if cfg.action_delay_max_steps > MAX_ACTION_DELAY_STEPS:
-            raise ValueError(f"action_delay_max_steps must be <= {MAX_ACTION_DELAY_STEPS}")
-        if cfg.lookahead_steps < 0 or cfg.lookahead_steps / cfg.policy_hz >= cfg.command_hold_s[0]:
-            raise ValueError("lookahead_steps must be >= 0 and span less than the shortest command hold")
-        if cfg.deadband_ticks and (
-            len(cfg.deadband_ticks) != 1 + len(cfg.extra_model_paths)
-            or torch.tensor(cfg.deadband_ticks).shape[1:] != (3, 2)
-        ):
-            raise ValueError("deadband_ticks needs one [[-, +]] * 3 table per actuator model")
+        _validate_cfg(cfg)
         self.cfg = cfg
         self.device = cfg.device
         self.num_envs = cfg.num_envs

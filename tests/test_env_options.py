@@ -290,6 +290,89 @@ def _small_env_config(**overrides):
     return HydraulicControlEnvCfg(**values)
 
 
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"speed_max": 0.0}, "speed_max"),
+        ({"speed_min": 0.2}, "speed_min"),
+        ({"pitch_rate_max": float("nan")}, "pitch_rate_max"),
+        ({"episode_length_s": 0.0}, "episode_length_s"),
+        ({"zero_speed_prob": 1.1}, "zero_speed_prob"),
+        ({"command_hold_s": (2.0, 1.0)}, "command_hold_s"),
+        ({"command_hold_s": (1.0,)}, "command_hold_s"),
+        ({"noise_v": -0.01}, "noise_v"),
+        ({"valve_gain_range": (1.2, 0.9)}, "valve_gain_range"),
+        ({"joint_speed_scale_range": (0.0, 1.0)}, "joint_speed_scale_range"),
+        ({"reset_pitch_std": -0.1}, "reset_pitch_std"),
+        ({"motion_start_prob": 0.5, "motion_pool_size": 0}, "motion_pool_size"),
+        ({"deadband_jitter_steps": -1}, "deadband_jitter_steps"),
+        ({"track_sigma": (0.0, 0.1)}, "track_sigma"),
+        ({"action_rate_scale": (-1.0, 1.0)}, "action_rate_scale"),
+        ({"linear_accel": -0.1}, "linear_accel"),
+        ({"lookahead_steps": -1}, "lookahead_steps"),
+        ({"lookahead_steps": 20, "command_hold_s": (1.0, 2.0)}, "lookahead_steps"),
+        ({"deadband_ticks": ((0, 0, 0),)}, "deadband_ticks"),
+    ],
+)
+def test_invalid_configs_fail_before_models_are_loaded(monkeypatch, overrides, match):
+    from hydraulic_controller import env as env_module
+    from hydraulic_controller.env import HydraulicControlEnv
+
+    def fail(*args, **kwargs):
+        raise AssertionError("model loading must not run for an invalid config")
+
+    monkeypatch.setattr(env_module, "ExcavatorKinematics", fail)
+    monkeypatch.setattr(env_module, "HydraulicPlant", fail)
+    cfg = _small_env_config(**overrides)
+    with pytest.raises(ValueError, match=match):
+        HydraulicControlEnv(cfg)
+
+
+@needs_models
+def test_packaged_default_config_builds_a_small_env():
+    pytest.importorskip("rsl_rl")
+    import yaml
+
+    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+
+    params = yaml.safe_load((ROOT / "models/controller/params/env.yaml").read_text())
+    params.pop("model_path")
+    params.pop("asset_path")
+    params.update(
+        extra_model_paths=(),
+        num_envs=4,
+        device="cpu",
+        governor_joint_speed_margin=0.0,
+        motion_start_prob=0.0,
+    )
+    cfg = HydraulicControlEnvCfg(**params)
+    env = HydraulicControlEnv(cfg)
+    assert env.get_observations()["policy"].shape[0] == 4
+    env.step(torch.zeros(4, 3))
+
+
+@needs_models
+def test_no_randomize_gives_identity_plant_and_noise_free_sensors():
+    pytest.importorskip("rsl_rl")
+    from hydraulic_controller.env import HydraulicControlEnv
+
+    cfg = _small_env_config(gyro_observations=True, randomize=False)
+    env = HydraulicControlEnv(cfg)
+    assert env._noise is None
+    torch.testing.assert_close(env.plant.valve_gain, torch.ones_like(env.plant.valve_gain))
+    torch.testing.assert_close(env.plant.valve_offset, torch.zeros_like(env.plant.valve_offset))
+    torch.testing.assert_close(env.plant.speed_scale, torch.ones_like(env.plant.speed_scale))
+    assert (env.plant.action_delay == 0).all()
+    assert env.sensors is not None
+    assert env.sensors.cfg.gyro_noise_std == env.sensors.cfg.gyro_bias_max == 0.0
+    assert env.sensors.cfg.angle_noise_std == 0.0 and env.sensors.cfg.delay_max_steps == 0
+    assert (env.sensors.bias == 0).all() and (env.sensors.delay == 0).all()
+    torch.testing.assert_close(env.get_observations()["policy"], env.plant.observe(env.command))
+    for _ in range(5):
+        obs = env.step(torch.zeros(cfg.num_envs, 3))[0]
+        torch.testing.assert_close(obs["policy"], env.plant.observe(env.command))
+
+
 @needs_models
 def test_disabled_curriculum_uses_final_settings():
     pytest.importorskip("rsl_rl")

@@ -403,7 +403,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--actuator-run", type=Path, help="Use the verified selected MLP from this actuator training run"
     )
     model_source.add_argument("--model", type=Path, help="Use an explicit actuator model directory")
-    parser.add_argument("--no_randomize", action="store_true", help="Disable plant perturbations and noise.")
+    parser.add_argument(
+        "--no_randomize",
+        action="store_true",
+        help=(
+            "Disable plant perturbations and sensor/observation noise. Reset-pose sampling, motion starts and "
+            "command sampling stay active unless overridden with --set."
+        ),
+    )
     checkpoint_source = parser.add_mutually_exclusive_group()
     checkpoint_source.add_argument(
         "--resume", help="Checkpoint to continue from (weights, critic, optimizer and iteration)."
@@ -505,6 +512,22 @@ def main() -> int:
         f"[INFO] {cfg.num_envs} envs at {cfg.policy_hz} Hz, {agent['num_steps_per_env']} steps/env per iteration, "
         f"observation {env.get_observations()['policy'].shape[1]}, randomize={cfg.randomize}"
     )
+    overridden = {item.partition("=")[0] for item in args.set}
+    sampling_keys = {
+        "motion_start_prob",
+        "command_step_prob",
+        "zero_speed_prob",
+        "zero_pitch_rate_prob",
+        "command_hold_s",
+        "speed_min",
+        "speed_max",
+        "pitch_rate_max",
+    }
+    if args.no_randomize and not overridden & sampling_keys:
+        print(
+            "[INFO] --no_randomize: reset-pose sampling, motion starts and command sampling remain active; "
+            "override motion_start_prob or command settings with --set for a deterministic baseline."
+        )
 
     class TrainingTimeLimit(Exception):
         pass
