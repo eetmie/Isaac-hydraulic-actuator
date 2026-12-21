@@ -115,7 +115,7 @@ def test_training_environment_steps_and_resets():
     env = HydraulicControlEnv(cfg)
     obs = env.get_observations()
     assert obs["policy"].shape == (8, env.plant.contract()["observation_dim"])
-    assert obs["critic"].shape[1] == obs["policy"].shape[1] + 10
+    assert obs["critic"].shape[1] == obs["policy"].shape[1] + 10 + 2  # perturbations + plant one-hot
     for _ in range(4):
         obs, reward, dones, extras = env.step(torch.zeros(8, 3))
         assert torch.isfinite(reward).all() and torch.isfinite(obs["policy"]).all()

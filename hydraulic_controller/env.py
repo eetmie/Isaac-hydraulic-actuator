@@ -177,6 +177,12 @@ class HydraulicControlEnv(VecEnv):
         self.plant = HydraulicPlant(
             cfg.model_path, self.kin, self.num_envs, self.device, self.settings, extra, cfg.tracked_point
         )
+        # Critic-only: which actuator network each environment runs (no columns with a single network).
+        models = 1 + len(extra)
+        self._plant_id = torch.eye(models, device=self.device)[
+            torch.arange(self.num_envs, device=self.device) % models
+        ]
+        self._plant_id = self._plant_id[:, : models if models > 1 else 0]
         self.speed_table = None
         if cfg.command_speed_mode == "achievable":
             from .core import ROOT
@@ -356,15 +362,26 @@ class HydraulicControlEnv(VecEnv):
                 "Termination/invalid": plant.invalid.float().mean(),
                 "Command/governor_fraction": self.intervention.mean(),
                 "Curriculum/progress": torch.tensor(progress),
+                "Reward/track": (self.time_scale * track).mean(),
+                "Reward/angular": (self.time_scale * angular_weight * angular).mean(),
+                "Reward/accel": (self.time_scale * cfg.accel_weight * accel).mean(),
+                "Reward/effort": -(self.time_scale * cfg.effort * plant.u_cmd.square().sum(1)).mean(),
+                "Reward/action_rate": -(
+                    rate_scale
+                    * (cfg.action_rate_l1 * du.abs().sum(1) + cfg.action_rate_l2 * du.square().sum(1))
+                ).mean(),
+                "Reward/termination": -(cfg.termination_penalty * terminated.float()).mean(),
             },
         }
+        # Snapshot before the update, so the next step compares its twist change with this command change.
+        self._last_command.copy_(self.command)
         done_ids = dones.nonzero().flatten()
         if len(done_ids):
             self._reset_idx(done_ids)
         self._update_command(resample=True)
-        # After resets, so a new episode's first acceleration is measured from its own start.
+        if len(done_ids):  # a new episode's first acceleration is measured from its own start
+            self._last_command[done_ids] = self.command[done_ids]
         self._last_twist = plant.tracking_state()[1]
-        self._last_command = self.command.clone()
         self._obs = self._compute_observations()
         self.common_step_counter += 1
         if self.motion_pool is not None and self.common_step_counter % cfg.motion_pool_refresh_steps == 0:
@@ -407,6 +424,7 @@ class HydraulicControlEnv(VecEnv):
                 plant.valve_offset,
                 plant.speed_scale[:, :3] - 1,
                 plant.action_delay[:, None].float() / MAX_ACTION_DELAY_STEPS,
+                self._plant_id,
             ),
             dim=1,
         )

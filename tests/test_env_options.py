@@ -236,7 +236,7 @@ def test_pose_priority_is_one_noise_free_observation_and_in_the_contract():
     assert contract["observation_fields"][-1] == "pose_priority"
     assert contract["pose_priority"]["default"] == pytest.approx(1 / 3)
     torch.testing.assert_close(obs["policy"][:, -1], env.priority)
-    assert obs["critic"].shape[1] == obs["policy"].shape[1] + 10
+    assert obs["critic"].shape[1] == obs["policy"].shape[1] + 10 + 2  # perturbations + plant one-hot
     assert 0 <= env.priority.min() and env.priority.max() <= 1 and env.priority.std() > 0.1
     for _ in range(3):
         obs = env.step(torch.zeros(32, 3))[0]
@@ -347,3 +347,21 @@ def test_controller_policy_holds_the_request_without_lookahead():
     ahead = policy.future(lambda tick: torch.full((2, 3), float(tick)), 10, 5)
     torch.testing.assert_close(ahead, torch.tensor([5.0, 10.0])[None, :, None].expand(2, 2, 3))
     torch.testing.assert_close(policy(torch.ones(2, 4), ahead)[:, 4:], ahead.flatten(1))
+
+
+def test_acceleration_reward_compares_with_the_command_change():
+    """The next step's reference acceleration is this step's command change, except right after a reset."""
+    pytest.importorskip("rsl_rl")
+    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+
+    env = HydraulicControlEnv(
+        HydraulicControlEnvCfg(num_envs=64, device="cpu", seed=3, command_step_prob=1.0)
+    )
+    changed = False
+    for _ in range(40):
+        before = env.command.clone()
+        dones = env.step(torch.zeros(64, 3))[2].bool()
+        torch.testing.assert_close(env._last_command[~dones], before[~dones])
+        torch.testing.assert_close(env._last_command[dones], env.command[dones])
+        changed |= bool((env.command[~dones] != before[~dones]).any())
+    assert changed, "commands should change within 40 steps"
