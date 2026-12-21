@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -89,6 +90,123 @@ class Predictor:
         return vh[:, 0] + self.net((x - src._x_mean) / src._x_std) * src._y_std + src._y_mean
 
 
+def stratified_cases(chunks, count, start=200, stride=2000):
+    """Deterministically sample synthetic rest/stop cases round-robin across chunks.
+
+    Every chunk contributes its first candidate before any chunk contributes its second, so an
+    early or long recording cannot dominate the synthetic checks.
+    """
+    if count <= 0:
+        return []
+    positions = [list(range(start, len(c["q"]), stride)) for c in chunks]
+    cases = []
+    for onset in range(max((len(found) for found in positions), default=0)):
+        for chunk, starts in zip(chunks, positions):
+            if onset < len(starts):
+                cases.append((chunk, starts[onset]))
+                if len(cases) >= count:
+                    return cases
+    return cases
+
+
+def selection_score(metrics):
+    """Lower is better on dev; include carriage pitch so pitch drift cannot be traded away."""
+    return (
+        metrics.get("path10_deg", 1e12)
+        + metrics.get("rest10_deg", 1e12)
+        + metrics.get("pitch_path_deg", 1e12)
+        + metrics.get("rest10_pitch_deg", 1e12)
+    )
+
+
+def passes_acceptance_guard(baseline_metrics, candidate_metrics):
+    """Acceptance rule: improve 10s position, allow <=10% regression elsewhere with floors."""
+    if not candidate_metrics.get("finite", False):
+        return False
+    accepted = candidate_metrics["path10_deg"] < baseline_metrics["path10_deg"]
+    for metric, floor in (
+        ("rest10_deg", 0.1),
+        ("stop_rate_rad_s", 0.005),
+        ("pitch_path_deg", 0.1),
+        ("rest10_pitch_deg", 0.1),
+        ("stop_pitch_rate_rad_s", 0.005),
+    ):
+        accepted &= candidate_metrics[metric] <= max(floor, baseline_metrics[metric] * 1.1)
+    accepted &= candidate_metrics["30"]["endpoint_deg"] <= baseline_metrics["30"]["endpoint_deg"] * 1.1
+    accepted &= candidate_metrics["30"]["pitch_endpoint_deg"] <= max(
+        0.1, baseline_metrics["30"]["pitch_endpoint_deg"] * 1.1
+    )
+    return bool(accepted)
+
+
+def acceptance_rule(acceptance_split):
+    if acceptance_split == "test":
+        prefix = "Accept on independent test split only"
+    elif acceptance_split == "dev_override":
+        prefix = "Accept on dev split (--allow_dev_only_acceptance)"
+    else:
+        prefix = (
+            "Baseline selected: independent test split unavailable; enable dev-only acceptance to override"
+        )
+    return (
+        f"{prefix}: candidate must improve 10s position vs baseline and keep <=10% regression on "
+        "30s endpoints, rest/hold, stop, and carriage-pitch path/rest/stop "
+        "(floors 0.1deg/0.005rad/s)"
+    )
+
+
+def independent_test_available(split_manifest):
+    """The test split is independent only when declared and backed by test chunk rows."""
+    return bool(split_manifest.get("independent_test_available")) and any(
+        row.get("split") == "test" for row in split_manifest.get("chunks", ())
+    )
+
+
+def resolve_acceptance(
+    baseline_dev,
+    candidate_dev,
+    *,
+    test_available,
+    allow_dev_only_acceptance,
+    baseline_test=None,
+    candidate_test=None,
+):
+    """Decide candidate acceptance on the independent test split, or explicitly on dev."""
+    if test_available:
+        if baseline_test is None or candidate_test is None:
+            raise ValueError("Test metrics are required when an independent test split is available")
+        accepted = passes_acceptance_guard(baseline_test, candidate_test)
+        return {
+            "candidate_accepted": accepted,
+            "acceptance_split": "test",
+            "baseline_metrics": baseline_test,
+            "candidate_metrics": candidate_test,
+            "note": "Accepted/rejected on the independent test split; dev selected the training checkpoint.",
+            "rule": acceptance_rule("test"),
+        }
+    if allow_dev_only_acceptance:
+        accepted = passes_acceptance_guard(baseline_dev, candidate_dev)
+        return {
+            "candidate_accepted": accepted,
+            "acceptance_split": "dev_override",
+            "baseline_metrics": baseline_dev,
+            "candidate_metrics": candidate_dev,
+            "note": "No independent test split; dev-only acceptance explicitly allowed by --allow_dev_only_acceptance.",
+            "rule": acceptance_rule("dev_override"),
+        }
+    return {
+        "candidate_accepted": False,
+        "acceptance_split": "unavailable",
+        "baseline_metrics": baseline_dev,
+        "candidate_metrics": candidate_dev,
+        "note": (
+            "WARNING: no independent test split is available; candidate saved for inspection but "
+            "baseline selected. Pass --allow_dev_only_acceptance to accept on dev."
+        ),
+        "rule": acceptance_rule("unavailable"),
+    }
+
+
 @torch.no_grad()
 def evaluate(path, chunks, device, count=24):
     """Common causal-history evaluation for every candidate; no measured state feedback during rollouts."""
@@ -127,9 +245,14 @@ def evaluate(path, chunks, device, count=24):
             "path_deg": float(torch.rad2deg(e[:, :, :3].mean())),
             "endpoint_deg": float(torch.rad2deg(e[-1, :, :3].mean())),
             "velocity_rmse_rad_s": ve[:, :, :3].mean().sqrt().item(),
+            "pitch_path_deg": float(torch.rad2deg(e[:, :, 3].mean())),
+            "pitch_endpoint_deg": float(torch.rad2deg(e[-1, :, 3].mean())),
+            "pitch_velocity_rmse_rad_s": ve[:, :, 3].mean().sqrt().item(),
         }
     # Synthetic holds and a commanded stop from measured moving histories.
-    cases = [(c, s) for c in chunks for s in range(200, len(c["q"]), 2000)][:count]
+    cases = stratified_cases(chunks, count)
+    if not cases:
+        raise ValueError("No synthetic rest/stop cases")
     rest = torch.tensor(np.stack([c["q"][s] for c, s in cases]), device=device)
     rest[:, 3] = 0
     q = torch.cat((rest, rest), 0)
@@ -138,7 +261,7 @@ def evaluate(path, chunks, device, count=24):
     vh = torch.cat((torch.zeros_like(moving), moving), 0)
     uh = torch.tensor(np.stack([c["u"][s - np.arange(61)] for c, s in cases]), device=device)
     uh = torch.cat((torch.zeros_like(uh), uh), 0)
-    late_speed = []
+    late_speed, late_pitch_speed = [], []
     for k in range(1000):
         uh = torch.cat((torch.zeros_like(uh[:, :1]), uh[:, :-1]), 1)
         v = p.next_velocity(q, vh, uh)
@@ -146,10 +269,14 @@ def evaluate(path, chunks, device, count=24):
         vh = torch.cat((v[:, None], vh[:, :-1]), 1)
         if k >= 900:
             late_speed.append(v[len(rest) :, :3].square())
+            late_pitch_speed.append(v[len(rest) :, 3].square())
     result["finite"] = bool(torch.isfinite(q).all())
     result["rest10_deg"] = float(torch.rad2deg((q[: len(rest), :3] - q0[: len(rest), :3]).abs().mean()))
     result["stop_rate_rad_s"] = float(torch.stack(late_speed).mean().sqrt())
+    result["rest10_pitch_deg"] = float(torch.rad2deg((q[: len(rest), 3] - q0[: len(rest), 3]).abs().mean()))
+    result["stop_pitch_rate_rad_s"] = float(torch.stack(late_pitch_speed).mean().sqrt())
     result["path10_deg"] = result["10"]["path_deg"]
+    result["pitch_path_deg"] = result["10"]["pitch_path_deg"]
     return result
 
 
@@ -263,8 +390,17 @@ def train(args):
     """Train a raw-gyro candidate and compare it to the frozen baseline."""
     budget_started = time.perf_counter()
     chunks, dev = load_chunks(args.out, "train"), load_chunks(args.out, "dev")
+    split_path = args.out / "split_manifest.json"
+    split = json.loads(split_path.read_text())
+    test_available = independent_test_available(split)
+    test_chunks = load_chunks(args.out, "test") if test_available else None
     baseline_metrics = evaluate(args.model, dev, args.device, args.cases)
     (args.out / "baseline_dev.json").write_text(json.dumps(baseline_metrics, indent=2) + "\n")
+    baseline_test_metrics = (
+        evaluate(args.model, test_chunks, args.device, args.cases) if test_available else None
+    )
+    if baseline_test_metrics is not None:
+        (args.out / "baseline_test.json").write_text(json.dumps(baseline_test_metrics, indent=2) + "\n")
     baseline_model = args.model.resolve()
     baseline_fingerprint = model_fingerprint(baseline_model)
     selection = {
@@ -274,8 +410,6 @@ def train(args):
         "budget": vars(args).copy(),
         "candidates": {},
     }
-    split_path = args.out / "split_manifest.json"
-    split = json.loads(split_path.read_text())
     provenance = {
         "dataset_manifest_sha256": split["dataset_manifest_sha256"],
         "split_manifest_sha256": digest(split_path),
@@ -345,7 +479,7 @@ def train(args):
                 provenance=provenance,
             )
             metrics = evaluate(out / "latest", dev, args.device, args.cases)
-            score = metrics.get("path10_deg", 1e12) + metrics.get("rest10_deg", 1e12)
+            score = selection_score(metrics)
             row = {
                 "step": step,
                 "loss": loss.item(),
@@ -376,20 +510,41 @@ def train(args):
             )
             break
     selection["candidates"][label] = json.loads((out / "model_meta.json").read_text())["training"]
-    candidate = selection["candidates"][label]["development"]
-    # Floors avoid rejecting numerical roundoff around the baseline's exact neutral bound.
-    accepted = candidate["finite"] and candidate["path10_deg"] < baseline_metrics["path10_deg"]
-    for metric, floor in (("rest10_deg", 0.1), ("stop_rate_rad_s", 0.005)):
-        accepted &= candidate[metric] <= max(floor, baseline_metrics[metric] * 1.1)
-    accepted &= candidate["30"]["endpoint_deg"] <= baseline_metrics["30"]["endpoint_deg"] * 1.1
+    candidate_dev_metrics = selection["candidates"][label]["development"]
+    candidate_test_metrics = evaluate(out, test_chunks, args.device, args.cases) if test_available else None
+    decision = resolve_acceptance(
+        baseline_metrics,
+        candidate_dev_metrics,
+        test_available=test_available,
+        allow_dev_only_acceptance=args.allow_dev_only_acceptance,
+        baseline_test=baseline_test_metrics,
+        candidate_test=candidate_test_metrics,
+    )
+    accepted = decision["candidate_accepted"]
+    selection["dev_metrics"] = {"baseline": baseline_metrics, "candidate": candidate_dev_metrics}
+    selection["test_metrics"] = (
+        {"baseline": baseline_test_metrics, "candidate": candidate_test_metrics} if test_available else None
+    )
+    selection["acceptance_split"] = decision["acceptance_split"]
+    selection["selection_note"] = decision["note"]
     selection["selected"] = str(out.resolve() if accepted else args.model.resolve())
     selection["selected_fingerprint"] = model_fingerprint(Path(selection["selected"]))
     selection["candidate_accepted"] = bool(accepted)
-    selection["rule"] = (
-        "Improve 10s position vs baseline; <=10% 30s/stop/hold regression (floors .1deg/.005rad/s)"
-    )
+    selection["rule"] = decision["rule"]
     (args.out / "selection.json").write_text(json.dumps(selection, indent=2) + "\n")
-    print(json.dumps({"selected": selection["selected"], "candidate_accepted": bool(accepted)}), flush=True)
+    if decision["acceptance_split"] == "unavailable":
+        print(decision["note"], file=sys.stderr, flush=True)
+    print(
+        json.dumps(
+            {
+                "selected": selection["selected"],
+                "candidate_accepted": bool(accepted),
+                "acceptance_split": decision["acceptance_split"],
+                "note": decision["note"],
+            }
+        ),
+        flush=True,
+    )
 
 
 def main():
@@ -416,6 +571,11 @@ def main():
     )
     parser.add_argument(
         "--pretrain_steps", type=int, default=8000, help="One-step regression updates for --scratch"
+    )
+    parser.add_argument(
+        "--allow_dev_only_acceptance",
+        action="store_true",
+        help="Allow candidate acceptance on dev when no independent test split is available",
     )
     parser.add_argument("--pretrain_lr", type=float, default=1e-3)
     args = parser.parse_args()

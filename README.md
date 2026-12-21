@@ -73,6 +73,13 @@ Slew training consumes the prepared recording/collection-group train/dev/test sp
 temporal tail holdout). Checkpoint selection uses the separate dev split, whose chunks must be long
 enough for 10 s free-run windows; the test split is counted and reported but not used for selection.
 
+Booms acceptance requires an independent test split: prepare with `--test-groups`, and the split
+manifest must declare `independent_test_available` with test chunk rows. Dev still selects the
+training-time checkpoint, while acceptance is evaluated on test and both dev and test metrics are
+recorded in `selection.json`. Without an independent test split, training still saves the candidate
+for inspection but selects the frozen baseline unless `--allow_dev_only_acceptance` is passed to opt
+into dev-based acceptance.
+
 **PPO controller.** No simulator is launched: the frozen actuator MLPs are the plant, and 4096
 environments run as batched Torch on the GPU. With no options, `train_controller.py` trains with the
 exact settings of `models/controller` (about 45 minutes on a laptop GPU):
