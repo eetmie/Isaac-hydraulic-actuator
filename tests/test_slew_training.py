@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,12 +11,43 @@ import torch
 from actuators import HydraulicActuatorNet
 from tests.test_release import ROOT
 from training.prepare import prepare
-from training.train_slew import HU, HV, WARM, Slew, load
+from training.train_slew import (
+    EVAL_LENGTH,
+    EVAL_STRIDE,
+    FIT_LENGTH,
+    FIT_STRIDE,
+    HU,
+    HV,
+    MIN_EVAL_ROWS,
+    WARM,
+    Slew,
+    SlewSegment,
+    load,
+    train,
+    window_counts,
+    window_summary,
+    windows,
+)
 
 
 def _sha(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _segment(recording, chunk, rows, *, split, seed=0):
+    rng = np.random.default_rng(seed)
+    u = np.clip(np.cumsum(rng.normal(0, 0.05, rows)), -1, 1).astype(np.float32)
+    v = np.sin(np.arange(rows) * 0.03 + seed).astype(np.float32) + rng.normal(0, 0.01, rows).astype(
+        np.float32
+    )
+    return SlewSegment(recording=recording, chunk=chunk, split=split, v=v, u=u, rows=np.arange(rows))
+
+
+def _train_args(**overrides):
+    values = dict(hidden=[4], seed=0, epochs=1, steps=2, device="cpu")
+    values.update(overrides)
+    return SimpleNamespace(**values)
 
 
 def _make_chunk(n=300, *, active=True):
@@ -284,3 +316,91 @@ def test_load_closes_npz_handles_and_keeps_arrays(tmp_path):
         np.testing.assert_array_equal(segment.v, v)
         np.testing.assert_array_equal(segment.u, u)
         np.testing.assert_array_equal(segment.rows, rows)
+
+
+def test_window_counts_report_per_recording_chunk_and_match_windows():
+    segments = [
+        _segment("rec_a", "a1", MIN_EVAL_ROWS, split="dev"),
+        _segment("rec_a", "a2", MIN_EVAL_ROWS + EVAL_STRIDE, split="dev"),
+        _segment("rec_b", "b1", MIN_EVAL_ROWS - 1, split="dev"),
+    ]
+    assert window_counts(segments, EVAL_LENGTH, EVAL_STRIDE) == [1, 2, 0]
+    assert window_counts([(s.v, s.u) for s in segments[:2]], EVAL_LENGTH, EVAL_STRIDE) == [1, 2]
+    summary = window_summary(segments, EVAL_LENGTH, EVAL_STRIDE)
+    assert summary["chunks"] == 3
+    assert summary["rows"] == 1062 + 1312 + 1061
+    assert summary["windows"] == 3
+    assert summary["recordings"]["rec_a"] == {
+        "rows": 1062 + 1312,
+        "windows": 3,
+        "chunks": [
+            {"chunk": "a1", "rows": 1062, "windows": 1},
+            {"chunk": "a2", "rows": 1312, "windows": 2},
+        ],
+    }
+    assert summary["recordings"]["rec_b"]["windows"] == 0
+    h, us, target = windows(segments[:2], EVAL_LENGTH, EVAL_STRIDE, "cpu")
+    assert h.shape == (3, HV)
+    assert us.shape == (3, WARM + EVAL_LENGTH)
+    assert target.shape == (3, EVAL_LENGTH)
+
+
+def test_train_rejects_empty_and_short_splits_with_clear_errors():
+    train_segment = _segment("r_train", "train_a", 300, split="train")
+    dev_ok = _segment("r_dev", "dev_ok", MIN_EVAL_ROWS, split="dev")
+    dev_short = _segment("r_dev", "dev_short", MIN_EVAL_ROWS - 1, split="dev")
+    with pytest.raises(ValueError, match="train split"):
+        train([], [dev_ok], _train_args())
+    with pytest.raises(ValueError, match="dev split"):
+        train([train_segment], [], _train_args())
+    with pytest.raises(ValueError, match="dev_short") as exc:
+        train([train_segment], [dev_ok, dev_short], _train_args())
+    message = str(exc.value)
+    assert "1061" in message and str(MIN_EVAL_ROWS) in message
+    assert "dev_ok" not in message
+    too_short_train = _segment("r_train", "train_short", WARM + FIT_LENGTH + 1, split="train")
+    with pytest.raises(ValueError, match="Train split yields no free-run windows"):
+        train([too_short_train], [dev_ok], _train_args())
+
+
+def test_train_uses_provided_dev_split_for_selection(monkeypatch):
+    train_segment = _segment("r_train", "train_a", 300, split="train", seed=1)
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=2)
+    seen = []
+
+    def fake_path_error(model, wins):
+        seen.append(wins)
+        return 0.25
+
+    monkeypatch.setattr("training.train_slew.path_error", fake_path_error)
+    _, score, summary = train([train_segment], [dev_segment], _train_args(seed=5))
+    assert score == 0.25
+    assert len(seen) == 1
+    expected = windows([dev_segment], EVAL_LENGTH, EVAL_STRIDE, "cpu")
+    for got, want in zip(seen[0], expected):
+        torch.testing.assert_close(got, want)
+    assert summary["horizon"] == {
+        "length": EVAL_LENGTH,
+        "stride": EVAL_STRIDE,
+        "warm": WARM,
+        "min_rows": MIN_EVAL_ROWS,
+    }
+    assert summary["train"]["chunks"] == 1 and summary["train"]["rows"] == 300
+    assert summary["train_finetune"]["windows"] == window_counts([train_segment], FIT_LENGTH, FIT_STRIDE)[0]
+    assert summary["dev"]["windows"] == 1
+    assert summary["dev"]["recordings"]["r_dev"]["chunks"] == [
+        {"chunk": "dev_a", "rows": MIN_EVAL_ROWS, "windows": 1}
+    ]
+
+
+def test_tiny_train_run_is_deterministic():
+    train_segment = _segment("r_train", "train_a", 220, split="train", seed=3)
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=4)
+    first, first_score, first_summary = train([train_segment], [dev_segment], _train_args(seed=7))
+    second, second_score, second_summary = train([train_segment], [dev_segment], _train_args(seed=7))
+    assert np.isfinite(first_score) and first_score == second_score
+    assert first_summary == second_summary
+    first_state, second_state = first.net.state_dict(), second.net.state_dict()
+    assert first_state.keys() == second_state.keys()
+    for key in first_state:
+        torch.testing.assert_close(first_state[key], second_state[key], rtol=0, atol=0)

@@ -1,10 +1,13 @@
 """Train the slew MLP (models/model_slew) from a canonical prepared split.
 
-Uses the frozen split and verified chunks from ``training.prepare``. Input: the last 11 base
-gyro-z rates and the last 21 slew commands (every 3rd sample, 0.6 s), newest first. Target: the
-next rate minus the current one. Heading is not an input, so the model is the same at every slew
-angle. Gyro rates are read from each recording's IMU file in the dataset root recorded by the
-prepared split manifest.
+Uses the frozen recording/collection-group split and verified chunks from ``training.prepare``.
+The train and dev splits are disjoint groups (no per-chunk temporal tail holdout); the dev split
+drives checkpoint selection and every dev chunk must be long enough for the 10 s free-run
+evaluation horizon (``WARM + 1000 + 2`` rows). The test split is reported but not used for
+selection. Input: the last 11 base gyro-z rates and the last 21 slew commands (every 3rd sample,
+0.6 s), newest first. Target: the next rate minus the current one. Heading is not an input, so the
+model is the same at every slew angle. Gyro rates are read from each recording's IMU file in the
+dataset root recorded by the prepared split manifest.
 
     uv run --project ../.. python -m training.prepare --out runs/booms
     uv run --project ../.. python -m training.train_slew --prepared runs/booms --out runs/slew
@@ -28,6 +31,9 @@ from actuators.hydraulic_actuator import MLP
 ROOT = Path(__file__).resolve().parents[1]
 HV, HU, STRIDE = 11, 21, 3  # gyro taps, command taps, command stride
 WARM = (HU - 1) * STRIDE  # samples of history before the first prediction
+EVAL_LENGTH, EVAL_STRIDE = 1000, 250  # 10 s free-run development horizon
+MIN_EVAL_ROWS = WARM + EVAL_LENGTH + 2  # minimum rows for one dev window
+FIT_LENGTH, FIT_STRIDE = 100, 7  # 1 s free-run windows for fine-tuning
 REST_LIMIT = 1e-3  # rad/s after 10 s at zero command from rest
 SPLITS = ("train", "dev", "test")
 SLEW_FIELDS = ("u_rotate", "source_raw_row", "source_control_row", "command_timestamp_s", "state_age_s")
@@ -205,14 +211,62 @@ class Slew:
             return float(self.rollout(torch.zeros(1, HV, device=self.device), z, 1000).abs().max())
 
 
+def _segment_arrays(segments):
+    """Normalize SlewSegment objects or (v, u) pairs to velocity/command arrays."""
+    for segment in segments:
+        if isinstance(segment, SlewSegment):
+            yield segment.v, segment.u
+        else:
+            v, u = segment
+            yield np.asarray(v), np.asarray(u)
+
+
+def _window_starts(rows, length, stride):
+    return range(WARM, rows - length - 1, stride)
+
+
+def window_counts(segments, length, stride):
+    """Number of free-run windows each segment (or (v, u) pair) yields."""
+    return [len(_window_starts(len(v), length, stride)) for v, _ in _segment_arrays(segments)]
+
+
+def _segment_labels(segment, index):
+    recording = getattr(segment, "recording", None)
+    chunk = getattr(segment, "chunk", None)
+    return recording or f"segment_{index}", chunk or f"segment_{index}"
+
+
+def window_summary(segments, length, stride):
+    """Per-recording/chunk free-run window counts and totals for one split."""
+    counts = window_counts(segments, length, stride)
+    rows = [len(v) for v, _ in _segment_arrays(segments)]
+    recordings = {}
+    for index, (segment, n, count) in enumerate(zip(segments, rows, counts)):
+        recording, chunk = _segment_labels(segment, index)
+        entry = recordings.setdefault(recording, {"rows": 0, "windows": 0, "chunks": []})
+        entry["rows"] += n
+        entry["windows"] += count
+        entry["chunks"].append({"chunk": chunk, "rows": n, "windows": count})
+    return {
+        "length": length,
+        "stride": stride,
+        "chunks": len(segments),
+        "rows": sum(rows),
+        "windows": sum(counts),
+        "recordings": recordings,
+    }
+
+
 def windows(segments, length, stride, device):
     """Free-run windows: (true history, commands, true future velocities) as tensors."""
     h, us, t = [], [], []
-    for v, u in segments:
-        for s in range(WARM, len(v) - length - 1, stride):
+    for v, u in _segment_arrays(segments):
+        for s in _window_starts(len(v), length, stride):
             h.append(v[s - np.arange(HV)])
             us.append(u[s - WARM : s + length])
             t.append(v[s + 1 : s + length + 1])
+    if not h:
+        raise ValueError(f"No free-run windows at length={length}, stride={stride}")
     return [torch.tensor(np.stack(a), device=device) for a in (h, us, t)]
 
 
@@ -224,14 +278,56 @@ def path_error(model, wins):
     return float((torch.cumsum(err, 1) * 0.01).abs().mean())
 
 
-def train(segments, args):
+def _train_summary(train_segments, dev_segments):
+    return {
+        "horizon": {
+            "length": EVAL_LENGTH,
+            "stride": EVAL_STRIDE,
+            "warm": WARM,
+            "min_rows": MIN_EVAL_ROWS,
+        },
+        "train": window_summary(train_segments, EVAL_LENGTH, EVAL_STRIDE),
+        "train_finetune": window_summary(train_segments, FIT_LENGTH, FIT_STRIDE),
+        "dev": window_summary(dev_segments, EVAL_LENGTH, EVAL_STRIDE),
+    }
+
+
+def _validate_splits(train_segments, dev_segments):
+    if not train_segments:
+        raise ValueError("Prepared train split has no active slew chunks")
+    if not dev_segments:
+        raise ValueError("Prepared dev split has no active slew chunks; add a dev recording group")
+    train_pairs = list(_segment_arrays(train_segments))
+    train_counts = window_counts(train_segments, FIT_LENGTH, FIT_STRIDE)
+    if not sum(train_counts):
+        details = ", ".join(
+            f"{_segment_labels(segment, index)[1]}={len(v)}"
+            for index, (segment, (v, _)) in enumerate(zip(train_segments, train_pairs))
+        )
+        raise ValueError(
+            f"Train split yields no free-run windows at length={FIT_LENGTH}, stride={FIT_STRIDE}; "
+            f"chunks must have at least {WARM + FIT_LENGTH + 2} rows ({details})"
+        )
+    dev_pairs = list(_segment_arrays(dev_segments))
+    dev_counts = window_counts(dev_segments, EVAL_LENGTH, EVAL_STRIDE)
+    short = []
+    for index, (segment, (v, _), count) in enumerate(zip(dev_segments, dev_pairs, dev_counts)):
+        if count == 0:
+            short.append(f"{_segment_labels(segment, index)[1]} ({len(v)} rows)")
+    if short:
+        raise ValueError(
+            f"Dev chunk(s) too short for the {EVAL_LENGTH}-sample free-run evaluation "
+            f"(stride={EVAL_STRIDE}, need at least {MIN_EVAL_ROWS} rows): {', '.join(short)}"
+        )
+
+
+def train(train_segments, dev_segments, args):
+    _validate_splits(train_segments, dev_segments)
     torch.manual_seed(args.seed)
-    cut = [int(0.9 * len(v)) for v, _ in segments]
-    train_segs = [(v[:c], u[:c]) for (v, u), c in zip(segments, cut)]
-    dev_segs = [(v[c:], u[c:]) for (v, u), c in zip(segments, cut)]
-    k = [np.arange(WARM, len(v) - 1) for v, _ in train_segs]
-    x = np.concatenate([features(v, u, i) for (v, u), i in zip(train_segs, k)])
-    y = np.concatenate([(v[i + 1] - v[i])[:, None] for (v, _), i in zip(train_segs, k)])
+    pairs = list(_segment_arrays(train_segments))
+    k = [np.arange(WARM, len(v) - 1) for v, _ in pairs]
+    x = np.concatenate([features(v, u, i) for (v, u), i in zip(pairs, k)])
+    y = np.concatenate([(v[i + 1] - v[i])[:, None] for (v, _), i in zip(pairs, k)])
     model = Slew(args.hidden, x, y, args.device)
     X, Y = torch.tensor(x, device=args.device), torch.tensor(y, device=args.device)
     rest = torch.zeros(1, HV + HU, device=args.device)
@@ -248,20 +344,20 @@ def train(segments, args):
             opt.step()
     model.calibrate_rest()
 
-    # 2) Free-run fine-tuning over 1 s; keep the best checkpoint on 10 s development rollouts.
-    H, U, T = windows(train_segs, 100, 7, args.device)
-    dev = windows(dev_segs, 1000, 250, args.device)
+    # 2) Free-run fine-tuning over 1 s; keep the best checkpoint on 10 s dev rollouts.
+    H, U, T = windows(train_segments, FIT_LENGTH, FIT_STRIDE, args.device)
+    dev = windows(dev_segments, EVAL_LENGTH, EVAL_STRIDE, args.device)
     opt = torch.optim.Adam(model.net.parameters(), 1e-4)
     best, state = float("inf"), None
     for step in range(1, args.steps + 1):
         idx = torch.randint(len(H), (256,), device=args.device)
-        err = model.rollout(H[idx], U[idx], 100) - T[idx]
+        err = model.rollout(H[idx], U[idx], FIT_LENGTH) - T[idx]
         loss = (err**2).mean() / model.ys.squeeze() ** 2 + (torch.cumsum(err, 1) * 0.01).abs().mean()
         loss = loss + ((model.delta(rest) / model.ys) ** 2).mean()
         opt.zero_grad()
         loss.backward()
         opt.step()
-        if step % 100 == 0:
+        if step % 100 == 0 or step == args.steps:
             model.calibrate_rest()
             score = path_error(model, dev)
             print(json.dumps({"step": step, "dev_path_rad": round(score, 4)}), flush=True)
@@ -269,7 +365,7 @@ def train(segments, args):
                 best, state = score, {n: p.clone() for n, p in model.net.state_dict().items()}
     model.net.load_state_dict(state)
     model.calibrate_rest()
-    return model, best
+    return model, best, _train_summary(train_segments, dev_segments)
 
 
 def save(model, out: Path, info: dict):
@@ -324,17 +420,25 @@ def main():
     args = p.parse_args()
     segments_by_split = load(args.prepared, args.dataset)
     for split in SPLITS:
-        segs = segments_by_split[split]
-        print(f"{split}: {len(segs)} chunks, {sum(len(s.v) for s in segs)} rows", flush=True)
-    segments = [(s.v, s.u) for s in segments_by_split["train"]]
-    if not segments:
-        raise ValueError("No active train slew chunks in the prepared split")
-    print(f"{len(segments)} slew train chunks, {sum(len(v) for v, _ in segments) / 6000:.1f} min", flush=True)
-    model, dev = train(segments, args)
+        summary = window_summary(segments_by_split[split], EVAL_LENGTH, EVAL_STRIDE)
+        print(
+            f"{split}: {summary['chunks']} chunks, {summary['rows']} rows, {summary['windows']} eval windows",
+            flush=True,
+        )
+    train_segs, dev_segs = segments_by_split["train"], segments_by_split["dev"]
+    model, dev, train_data = train(train_segs, dev_segs, args)
     drift = model.rest_drift()
     manifest = json.loads((args.prepared / "split_manifest.json").read_text())
     dataset_root = args.dataset if args.dataset is not None else Path(manifest["dataset"])
     dataset_manifest = dataset_root / "dataset.json"
+    test_data = window_summary(segments_by_split["test"], EVAL_LENGTH, EVAL_STRIDE)
+    data_summary = {
+        "horizon": train_data["horizon"],
+        "train": train_data["train"],
+        "train_finetune": train_data["train_finetune"],
+        "dev": train_data["dev"],
+        "test": test_data,
+    }
     info = dict(
         seed=args.seed,
         dev_path_rad=dev,
@@ -342,8 +446,10 @@ def main():
         dataset_sha256=_digest_file(dataset_manifest) if dataset_manifest.is_file() else None,
         split_manifest_sha256=_digest_file(args.prepared / "split_manifest.json"),
         prepared=str(args.prepared.resolve()),
-        split_chunks={split: len(segments_by_split[split]) for split in SPLITS},
-        split_rows={split: sum(len(s.v) for s in segments_by_split[split]) for split in SPLITS},
+        split_chunks={split: data_summary[split]["chunks"] for split in SPLITS},
+        split_rows={split: data_summary[split]["rows"] for split in SPLITS},
+        split_eval_windows={split: data_summary[split]["windows"] for split in SPLITS},
+        data_summary=data_summary,
     )
     save(model, args.out / "model", info)
     print(json.dumps(info), flush=True)

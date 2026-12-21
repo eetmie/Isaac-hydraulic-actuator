@@ -69,6 +69,10 @@ uv run --project ../.. python -m training.train_booms train --out runs/booms --s
 uv run --project ../.. python -m training.train_slew --out runs/slew
 ```
 
+Slew training consumes the prepared recording/collection-group train/dev/test split (no per-chunk
+temporal tail holdout). Checkpoint selection uses the separate dev split, whose chunks must be long
+enough for 10 s free-run windows; the test split is counted and reported but not used for selection.
+
 **PPO controller.** No simulator is launched: the frozen actuator MLPs are the plant, and 4096
 environments run as batched Torch on the GPU. With no options, `train_controller.py` trains with the
 exact settings of `models/controller` (about 45 minutes on a laptop GPU):
