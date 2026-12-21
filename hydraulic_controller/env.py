@@ -191,7 +191,9 @@ class HydraulicControlEnv(VecEnv):
             from .core import ROOT
             from .speed_limits import SpeedTable
 
-            self.speed_table = SpeedTable.load_or_build(cfg.model_path, self.kin, ROOT / "runs/speed_tables")
+            self.speed_table = SpeedTable.load_or_build(
+                cfg.model_path, self.kin, ROOT / "runs/speed_tables", extra_models=extra
+            )
         elif cfg.command_speed_mode != "uniform":
             raise ValueError(f"unknown command_speed_mode {cfg.command_speed_mode!r}")
         from .observations import SensorObservation, SensorSettings

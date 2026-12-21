@@ -16,6 +16,7 @@ is reported beside it, and the gap between the two is what flow sharing costs.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -25,9 +26,10 @@ from pathlib import Path
 import torch
 
 from .benchmark import PLANTS
-from .core import HOME, HydraulicPlant, sha256
+from .core import HOME, HydraulicPlant, model_fingerprint, sha256
 
 PID_JOINTS = ("boom", "arm", "bucket")
+SPEED_TABLE_CACHE_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -383,9 +385,21 @@ class SpeedTable:
     def __init__(self, axes: list[torch.Tensor], directions_deg: torch.Tensor, speed: torch.Tensor):
         self.axes, self.directions_deg, self.speed = axes, directions_deg, speed  # speed [B, A, K, D]
 
+    @staticmethod
+    def _models(model: Path, extra_models: tuple[Path, ...]) -> tuple[Path, ...]:
+        return (Path(model), *(Path(path) for path in extra_models))
+
     @classmethod
     @torch.no_grad()
-    def build(cls, model: Path, kin, points: int = 8, directions: int = 12, chunk: int = 24) -> "SpeedTable":
+    def build(
+        cls,
+        model: Path,
+        kin,
+        points: int = 8,
+        directions: int = 12,
+        chunk: int = 24,
+        extra_models: tuple[Path, ...] = (),
+    ) -> "SpeedTable":
         device = kin.limits.device
         margin = 0.05
         axes = [
@@ -399,19 +413,36 @@ class SpeedTable:
             directions_deg=tuple(degrees.tolist()), random_valves=256, speed_ladder_mm_s=(5.0, 250.0, 24)
         )
         vectors = direction_vectors(cfg.directions_deg, device)
-        speed = torch.cat(
-            [
-                achievable_tip_speeds(model, kin, poses[i : i + chunk], vectors, cfg)[0]
-                for i in range(0, len(poses), chunk)
-            ]
-        )
+        speed = None
+        for path in cls._models(model, extra_models):
+            current = torch.cat(
+                [
+                    achievable_tip_speeds(path, kin, poses[i : i + chunk], vectors, cfg)[0]
+                    for i in range(0, len(poses), chunk)
+                ]
+            )
+            speed = current if speed is None else torch.minimum(speed, current)
         return cls(axes, degrees, speed.reshape(points, points, points, directions))
 
     @classmethod
     def load_or_build(
-        cls, model: Path, kin, cache_dir: Path, points: int = 8, directions: int = 12
+        cls,
+        model: Path,
+        kin,
+        cache_dir: Path,
+        points: int = 8,
+        directions: int = 12,
+        extra_models: tuple[Path, ...] = (),
     ) -> "SpeedTable":
-        key = f"{sha256(Path(model) / 'mlp_state_dict.pt')[:16]}_{sha256(Path(kin.path))[:8]}_{points}x{directions}.pt"
+        models = cls._models(model, extra_models)
+        fingerprints = [model_fingerprint(path) for path in models]
+        model_digest = hashlib.sha256(
+            json.dumps(
+                {"cache_version": SPEED_TABLE_CACHE_VERSION, "models": fingerprints}, sort_keys=True
+            ).encode()
+        ).hexdigest()
+        asset_hash = sha256(Path(kin.path))
+        key = f"v{SPEED_TABLE_CACHE_VERSION}_{model_digest}_{asset_hash}_{points}x{directions}.pt"
         path = Path(cache_dir) / key
         device = kin.limits.device
         if path.exists():
@@ -421,7 +452,7 @@ class SpeedTable:
                 data["directions_deg"].to(device),
                 data["speed"].to(device),
             )
-        table = cls.build(model, kin, points, directions)
+        table = cls.build(model, kin, points, directions, extra_models=extra_models)
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
@@ -429,6 +460,11 @@ class SpeedTable:
                 "directions_deg": table.directions_deg,
                 "speed": table.speed,
                 "model": str(model),
+                "models": [str(p) for p in models],
+                "model_fingerprints": [{"path": str(p), "files": fp} for p, fp in zip(models, fingerprints)],
+                "asset": str(kin.path),
+                "asset_sha256": asset_hash,
+                "cache_version": SPEED_TABLE_CACHE_VERSION,
             },
             path,
         )
