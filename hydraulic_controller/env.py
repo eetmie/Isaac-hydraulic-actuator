@@ -66,7 +66,10 @@ class HydraulicControlEnvCfg:
     reset_pitch_std: float = 0.002
     governor_joint_speed_margin: float = 0.8
 
-    # Reward. Tracking terms are per 0.05 s of simulated time; action-rate terms are per unit valve travel.
+    # Reward. Tracking, effort and error terms are per 0.05 s of simulated time; action-rate L1 is per unit of
+    # valve travel and action-rate L2 is scaled by 1 / time_scale so one simulated second weighs like the 20 Hz
+    # baseline. Curriculum progress is over curriculum_steps 0.05 s reference steps (7200 = 360 s); <= 0 disables
+    # the curriculum and uses the final settings from the start.
     curriculum_steps: int = 300 * 24
     track_sigma: tuple[float, float] = (0.08, 0.03)
     track_fine_sigma: float = 0.01
@@ -165,7 +168,7 @@ class HydraulicControlEnv(VecEnv):
         self.settings = cfg.settings
         self.decimation = self.settings.decimation
         self.policy_dt = self.settings.policy_dt
-        self.time_scale = self.policy_dt / 0.05  # the reward's tracking and penalty terms are per 0.05 s
+        self.time_scale = self.policy_dt / 0.05  # policy steps per 0.05 s reference step
         self.max_episode_length = round(cfg.episode_length_s / self.policy_dt)
         self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.common_step_counter = 0
@@ -277,7 +280,10 @@ class HydraulicControlEnv(VecEnv):
     @torch.no_grad()
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
         cfg, plant = self.cfg, self.plant
-        progress = min(1.0, self.common_step_counter / max(1, cfg.curriculum_steps))
+        if cfg.curriculum_steps <= 0:
+            progress = 1.0
+        else:
+            progress = min(1.0, self.common_step_counter * self.time_scale / cfg.curriculum_steps)
 
         def lerp(pair):
             return pair[0] + (pair[1] - pair[0]) * progress
@@ -327,9 +333,10 @@ class HydraulicControlEnv(VecEnv):
             + cfg.accel_weight * accel
             - cfg.effort * plant.u_cmd.square().sum(1)
         )
-        reward -= rate_scale * (
-            cfg.action_rate_l1 * du.abs().sum(1) + cfg.action_rate_l2 * du.square().sum(1)
+        action_rate = cfg.action_rate_l1 * du.abs().sum(1) + (
+            cfg.action_rate_l2 / self.time_scale * du.square().sum(1)
         )
+        reward -= rate_scale * action_rate
         reward -= self.time_scale * (
             cfg.linear_error_weight * speed_error / cfg.speed_max
             + angular_error_weight * angle_rate_error / cfg.pitch_rate_max
@@ -354,6 +361,7 @@ class HydraulicControlEnv(VecEnv):
                 "Tracking/accel_error_m_s2": accel_error.mean(),
                 "Tracking/sigma_mm_s": torch.tensor(sigma * 1000),
                 "Valves/du_mean": du.abs().mean(),
+                "Valves/travel_per_s_mean": du.abs().mean() / self.policy_dt,
                 "Valves/du_p99": torch.quantile(du.abs().flatten(), 0.99),
                 "Valves/saturated": (plant.u_cmd.abs() > 0.98).float().mean(),
                 "Valves/abs_mean": plant.u_cmd.abs().mean(),
@@ -366,10 +374,7 @@ class HydraulicControlEnv(VecEnv):
                 "Reward/angular": (self.time_scale * angular_weight * angular).mean(),
                 "Reward/accel": (self.time_scale * cfg.accel_weight * accel).mean(),
                 "Reward/effort": -(self.time_scale * cfg.effort * plant.u_cmd.square().sum(1)).mean(),
-                "Reward/action_rate": -(
-                    rate_scale
-                    * (cfg.action_rate_l1 * du.abs().sum(1) + cfg.action_rate_l2 * du.square().sum(1))
-                ).mean(),
+                "Reward/action_rate": -(rate_scale * action_rate).mean(),
                 "Reward/termination": -(cfg.termination_penalty * terminated.float()).mean(),
             },
         }

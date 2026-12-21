@@ -45,6 +45,11 @@ def tracking_point(resume: str | Path | None = None, requested: str | None = Non
     return point
 
 
+def default_lookahead_steps(policy_hz: int) -> int:
+    """Reference lookahead steps for a 0.2 s window at any policy rate."""
+    return max(0, round(0.2 * policy_hz))
+
+
 def agent_config(args, policy_hz: int) -> dict:
     """RSL-RL runner configuration; discounting is defined in seconds so other policy rates stay comparable."""
     steps = max(1, round(args.rollout_s * policy_hz))
@@ -126,7 +131,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save_interval", type=int, default=100)
     parser.add_argument("--policy_hz", type=int, default=20, help="Policy rate; must divide 100 Hz.")
     parser.add_argument("--rollout_s", type=float, default=1.2, help="PPO rollout length per env [s].")
-    parser.add_argument("--curriculum_iterations", type=int, default=300)
+    parser.add_argument(
+        "--curriculum_s",
+        type=float,
+        default=360.0,
+        help="Curriculum horizon [s] of simulated time; 0 disables.",
+    )
     parser.add_argument("--entropy_coef", type=float, default=0.002)
     parser.add_argument("--learning_rate", type=float, default=3e-4)
     parser.add_argument("--lr_schedule", choices=("adaptive", "fixed"), default="fixed")
@@ -173,6 +183,13 @@ def main() -> int:
         parser.error("--max_seconds must be positive")
     if args.save_interval <= 0:
         parser.error("--save_interval must be positive")
+    if args.curriculum_s < 0:
+        parser.error("--curriculum_s must be non-negative")
+    if args.curriculum_s > 0 and args.max_iterations * args.rollout_s < args.curriculum_s:
+        print(
+            f"[WARNING] max_iterations * rollout_s ({args.max_iterations * args.rollout_s:g} s) < "
+            f"curriculum_s ({args.curriculum_s:g} s); the curriculum will not finish"
+        )
 
     import torch
     import yaml
@@ -201,7 +218,8 @@ def main() -> int:
         seed=args.seed,
         policy_hz=args.policy_hz,
         randomize=not args.no_randomize,
-        curriculum_steps=args.curriculum_iterations * agent["num_steps_per_env"],
+        curriculum_steps=round(args.curriculum_s / 0.05),
+        lookahead_steps=default_lookahead_steps(args.policy_hz),
         tracked_point=tracking_point(args.resume),
     )
     for item in args.set:

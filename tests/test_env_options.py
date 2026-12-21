@@ -272,6 +272,84 @@ def test_time_scaled_rewards_weigh_each_second_alike_at_any_policy_rate(hz):
     assert env.time_scale * hz == pytest.approx(20.0)
 
 
+def _small_env_config(**overrides):
+    from hydraulic_controller.env import HydraulicControlEnvCfg
+
+    values = dict(
+        num_envs=4,
+        device="cpu",
+        episode_length_s=60.0,
+        extra_model_paths=(),
+        governor_joint_speed_margin=0.0,
+        motion_start_prob=0.0,
+        gyro_observations=False,
+        randomize=False,
+        lookahead_steps=0,
+    )
+    values.update(overrides)
+    return HydraulicControlEnvCfg(**values)
+
+
+@needs_models
+def test_disabled_curriculum_uses_final_settings():
+    pytest.importorskip("rsl_rl")
+    from hydraulic_controller.env import HydraulicControlEnv
+
+    cfg = _small_env_config(curriculum_steps=0)
+    env = HydraulicControlEnv(cfg)
+    log = env.step(torch.zeros(cfg.num_envs, 3))[3]["log"]
+    assert log["Curriculum/progress"].item() == pytest.approx(1.0)
+    assert log["Tracking/sigma_mm_s"].item() == pytest.approx(30.0)
+
+
+@needs_models
+def test_curriculum_progress_advances_in_simulated_time():
+    pytest.importorskip("rsl_rl")
+    from hydraulic_controller.env import HydraulicControlEnv
+
+    progress = {}
+    for hz in (10, 20):
+        cfg = _small_env_config(policy_hz=hz, curriculum_steps=200)
+        env = HydraulicControlEnv(cfg)
+        env.step(torch.zeros(cfg.num_envs, 3))
+        progress[hz] = env.step(torch.zeros(cfg.num_envs, 3))[3]["log"]["Curriculum/progress"].item()
+    assert progress[10] == pytest.approx(2 * progress[20])
+    assert progress[20] == pytest.approx(1 / 200)
+
+
+@needs_models
+@pytest.mark.parametrize("hz", [10, 20, 50])
+def test_action_rate_l2_reward_is_time_scaled(hz):
+    pytest.importorskip("rsl_rl")
+    from hydraulic_controller.env import HydraulicControlEnv
+
+    cfg = _small_env_config(policy_hz=hz)
+    env = HydraulicControlEnv(cfg)
+    env.common_step_counter = 1 << 30  # curriculum finished: final rate scale
+    actions = torch.randn(cfg.num_envs, 3, generator=torch.Generator().manual_seed(0)) * 0.05
+    previous = env.plant.u_cmd.clone()
+    _, _, dones, extras = env.step(actions)
+    assert not dones.any()
+    du = env.plant.u_cmd - previous
+    expected = -(
+        cfg.action_rate_scale[1]
+        * (cfg.action_rate_l1 * du.abs().sum(1) + cfg.action_rate_l2 / env.time_scale * du.square().sum(1))
+    ).mean()
+    assert extras["log"]["Reward/action_rate"].item() == pytest.approx(expected.item())
+
+
+def test_default_lookahead_stays_a_fifth_of_a_second_across_policy_rates():
+    import sys
+
+    sys.path.insert(0, str(ROOT))
+    import train_controller
+
+    assert train_controller.default_lookahead_steps(20) == 4
+    for hz in (5, 10, 20, 25, 50, 100):
+        steps = train_controller.default_lookahead_steps(hz)
+        assert steps / hz == pytest.approx(0.2)
+
+
 def test_controller_policy_appends_the_pose_priority_slider():
     from hydraulic_controller.policy import ControllerPolicy
 
