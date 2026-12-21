@@ -27,22 +27,122 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 
-def tracking_point(resume: str | Path | None = None, requested: str | None = None) -> str:
-    """Default new policies to the pivot; resuming must preserve the checkpoint's observation semantics."""
+CURRICULUM_REFERENCE_STEPS_KEY = "curriculum_reference_steps"
+
+
+def checkpoint_contract(checkpoint: str | Path) -> dict:
+    """Read the controller contract stored next to a training checkpoint."""
+    path = Path(checkpoint)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+    contract_path = path.parent / "controller_contract.json"
+    if not contract_path.is_file():
+        raise FileNotFoundError(f"Checkpoint contract not found: {contract_path}")
+    try:
+        contract = json.loads(contract_path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid checkpoint contract {contract_path}: {exc}") from exc
+    if not isinstance(contract, dict):
+        raise ValueError(f"Invalid checkpoint contract {contract_path}: expected a JSON object")
+    return contract
+
+
+def tracking_point(
+    resume: str | Path | None = None,
+    requested: str | None = None,
+    init_from: str | Path | None = None,
+) -> str:
+    """Default new policies to the pivot; continuing from a checkpoint preserves its observation semantics."""
     from hydraulic_controller.kinematics import TRACKED_POINTS
 
+    if resume is not None and init_from is not None:
+        raise ValueError("Specify only one of --resume and --init_from")
+    source = init_from if init_from is not None else resume
     saved = None
-    if resume is not None:
-        contract = json.loads((Path(resume).parent / "controller_contract.json").read_text())
+    if source is not None:
+        contract = checkpoint_contract(source)
         saved = contract.get("tracked_point", "tip")
     point = requested if requested is not None else (saved if saved is not None else "pivot")
     if point not in TRACKED_POINTS:
         raise ValueError(f"Unknown tracking point: {point!r}")
     if saved is not None and point != saved:
+        mode = "initialize from" if init_from is not None else "resume"
         raise ValueError(
-            f"Cannot resume a {saved}-tracking checkpoint with {point} observations; train from scratch"
+            f"Cannot {mode} a {saved}-tracking checkpoint with {point} observations; train from scratch"
         )
     return point
+
+
+def curriculum_reference_steps(env) -> float:
+    """Elapsed curriculum reference steps in 0.05 s units, independent of the policy rate."""
+    return float(env.common_step_counter) * float(env.time_scale)
+
+
+def checkpoint_payload(runner, env, infos: dict | None = None) -> dict:
+    """RSL-RL checkpoint dictionary augmented with policy-rate-independent curriculum progress."""
+    payload = runner.alg.save()
+    payload["iter"] = runner.current_learning_iteration
+    payload["infos"] = infos
+    payload[CURRICULUM_REFERENCE_STEPS_KEY] = curriculum_reference_steps(env)
+    return payload
+
+
+def save_checkpoint(runner, env, path: str | Path, infos: dict | None = None) -> None:
+    """Save a runner checkpoint with curriculum progress and register it with the logger."""
+    import torch
+
+    torch.save(checkpoint_payload(runner, env, infos), path)
+    runner.logger.save_model(path, runner.current_learning_iteration)
+
+
+def restore_curriculum_state(env, checkpoint: dict, iteration: int, num_steps_per_env: int) -> None:
+    """Restore simulated-time curriculum progress from a checkpoint, with a legacy-iteration fallback."""
+    if checkpoint.get(CURRICULUM_REFERENCE_STEPS_KEY) is not None:
+        reference_steps = float(checkpoint[CURRICULUM_REFERENCE_STEPS_KEY])
+        env.common_step_counter = max(0, round(reference_steps / float(env.time_scale)))
+    else:
+        env.common_step_counter = max(0, (iteration + 1) * num_steps_per_env)
+
+
+def load_runner_checkpoint(runner, args, env, num_steps_per_env: int) -> dict | None:
+    """Load weights according to --resume or --init_from and restore curriculum state."""
+    resume = getattr(args, "resume", None)
+    init_from = getattr(args, "init_from", None)
+    if resume is not None and init_from is not None:
+        raise ValueError("--resume and --init_from are mutually exclusive")
+    if init_from is not None:
+        path = Path(init_from)
+        if not path.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+        loaded = runner.load(
+            str(path),
+            load_cfg={
+                "actor": True,
+                "critic": True,
+                "optimizer": False,
+                "iteration": False,
+                "rnd": False,
+            },
+        )
+        runner.current_learning_iteration = 0
+        env.common_step_counter = 0
+        return loaded
+    if resume is None:
+        return None
+    path = Path(resume)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+    loaded = runner.load(str(path))
+    import torch
+
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    restore_curriculum_state(
+        env,
+        checkpoint,
+        getattr(runner, "current_learning_iteration", 0),
+        num_steps_per_env,
+    )
+    return loaded
 
 
 def default_lookahead_steps(policy_hz: int) -> int:
@@ -167,7 +267,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     model_source.add_argument("--model", type=Path, help="Use an explicit actuator model directory")
     parser.add_argument("--no_randomize", action="store_true", help="Disable plant perturbations and noise.")
-    parser.add_argument("--resume", help="Checkpoint to continue from (weights and optimizer).")
+    checkpoint_source = parser.add_mutually_exclusive_group()
+    checkpoint_source.add_argument(
+        "--resume", help="Checkpoint to continue from (weights, critic, optimizer and iteration)."
+    )
+    checkpoint_source.add_argument(
+        "--init_from",
+        help="Checkpoint for actor/critic initialization only (fresh optimizer, iteration 0, curriculum 0).",
+    )
     parser.add_argument(
         "--set", nargs="*", default=[], metavar="KEY=VALUE", help="Override HydraulicControlEnvCfg fields."
     )
@@ -220,7 +327,7 @@ def main() -> int:
         randomize=not args.no_randomize,
         curriculum_steps=round(args.curriculum_s / 0.05),
         lookahead_steps=default_lookahead_steps(args.policy_hz),
-        tracked_point=tracking_point(args.resume),
+        tracked_point=tracking_point(args.resume, init_from=args.init_from),
     )
     for item in args.set:
         key, _, value = item.partition("=")
@@ -229,7 +336,7 @@ def main() -> int:
         if not hasattr(cfg, key):
             parser.error(f"Unknown environment field: {key}")
         setattr(cfg, key, type(getattr(cfg, key))(yaml.safe_load(value)))
-    cfg.tracked_point = tracking_point(args.resume, cfg.tracked_point)
+    cfg.tracked_point = tracking_point(args.resume, cfg.tracked_point, init_from=args.init_from)
     if args.model is not None:
         cfg.model_path = str(args.model.resolve())
 
@@ -258,14 +365,13 @@ def main() -> int:
 
     class BudgetRunner(OnPolicyRunner):
         def save(self, path, infos=None):
-            super().save(path, infos)
+            save_checkpoint(self, env, path, infos)
             if args.max_seconds is not None and time.monotonic() - started >= args.max_seconds:
                 raise TrainingTimeLimit
 
     runner = BudgetRunner(env, copy.deepcopy(agent), str(log_dir), device=args.device)
     runner.logger.git_status_repos.append(__file__)
-    if args.resume:
-        runner.load(args.resume)
+    load_runner_checkpoint(runner, args, env, agent["num_steps_per_env"])
     started = time.monotonic()
     reason = "iterations"
     try:
