@@ -7,10 +7,12 @@ extend-exclude = ["local"]
 select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.per-file-ignores]
-# Isaac imports must follow AppLauncher; standalone training scripts set sys.path.
-"sim.py" = ["E402"]
-"training/test_*.py" = ["E402"]
+# Tests set sys.path before importing the repository modules.
+"tests/test_*.py" = ["E402"]
 
 [tool.pytest.ini_options]
-testpaths = ["training"]
+# Lets `pytest` find actuators/ and training/ from any working directory,
+# e.g. from the Isaac Lab root as `scripts/Isaac-hydraulic-actuator/tests`.
+pythonpath = ["."]
+testpaths = ["tests"]
 norecursedirs = ["local", "runs", ".git"]

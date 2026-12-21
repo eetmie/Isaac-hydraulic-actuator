@@ -1,0 +1,275 @@
+"""Train the hydraulic pivot-velocity controller with RSL-RL PPO on the learned actuator plant.
+
+No simulator is launched: the frozen actuator MLP is the plant, and thousands of environments run as batched
+Torch on the GPU. From the Isaac Lab root::
+
+    uv run python scripts/Isaac-hydraulic-actuator/train_controller.py --run_name my_controller
+
+The defaults reproduce models/controller: plants models/model_booms and models/model_booms_v5, CAPS action
+smoothness, 3500 iterations (about 45 minutes on a laptop GPU).
+
+Checkpoints land in ``logs/rsl_rl/hydraulic_controller/<time>_<run_name>/`` next to ``controller_contract.json``,
+which ``run_controller.py`` uses to rebuild the exact plant, kinematics and observation layout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+import time
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+
+def tracking_point(resume: str | Path | None = None, requested: str | None = None) -> str:
+    """Default new policies to the pivot; resuming must preserve the checkpoint's observation semantics."""
+    from hydraulic_controller.kinematics import TRACKED_POINTS
+
+    saved = None
+    if resume is not None:
+        contract = json.loads((Path(resume).parent / "controller_contract.json").read_text())
+        saved = contract.get("tracked_point", "tip")
+    point = requested if requested is not None else (saved if saved is not None else "pivot")
+    if point not in TRACKED_POINTS:
+        raise ValueError(f"Unknown tracking point: {point!r}")
+    if saved is not None and point != saved:
+        raise ValueError(
+            f"Cannot resume a {saved}-tracking checkpoint with {point} observations; train from scratch"
+        )
+    return point
+
+
+def agent_config(args, policy_hz: int) -> dict:
+    """RSL-RL runner configuration; discounting is defined in seconds so other policy rates stay comparable."""
+    steps = max(1, round(args.rollout_s * policy_hz))
+    time_scale = 20.0 / policy_hz
+    return {
+        "class_name": "OnPolicyRunner",
+        "seed": args.seed,
+        "device": args.device,
+        "num_steps_per_env": steps,
+        "max_iterations": args.max_iterations,
+        "save_interval": args.save_interval,
+        "experiment_name": "hydraulic_controller",
+        "run_name": args.run_name,
+        "logger": "tensorboard",
+        "check_for_nan": True,
+        "multi_gpu": None,
+        "obs_groups": {"actor": ["policy"], "critic": ["critic"]},
+        "actor": {
+            "class_name": "MLPModel",
+            "hidden_dims": list(args.actor_dims),
+            "activation": args.activation,
+            "obs_normalization": True,
+            "distribution_cfg": {
+                "class_name": "GaussianDistribution",
+                "init_std": args.init_std,
+                "std_type": "scalar",
+            },
+        },
+        "critic": {
+            "class_name": "MLPModel",
+            "hidden_dims": list(args.critic_dims),
+            "activation": args.activation,
+            "obs_normalization": True,
+            "distribution_cfg": None,
+        },
+        "algorithm": {
+            "class_name": "hydraulic_controller.caps:CapsPPO"
+            if args.caps_temporal or args.caps_spatial
+            else "PPO",
+            "num_learning_epochs": 5,
+            "num_mini_batches": 4,
+            "learning_rate": args.learning_rate,
+            "schedule": args.lr_schedule,
+            "gamma": 0.99**time_scale,
+            "lam": 0.95**time_scale,
+            "entropy_coef": args.entropy_coef,
+            "desired_kl": 0.01,
+            "max_grad_norm": 1.0,
+            "optimizer": "adam",
+            "value_loss_coef": 1.0,
+            "use_clipped_value_loss": True,
+            "clip_param": 0.2,
+            "normalize_advantage_per_mini_batch": False,
+            "share_cnn_encoders": False,
+            "rnd_cfg": None,
+            "symmetry_cfg": None,
+            **(
+                {
+                    "caps_temporal": args.caps_temporal,
+                    "caps_spatial": args.caps_spatial,
+                    "caps_sigma": args.caps_sigma,
+                }
+                if args.caps_temporal or args.caps_spatial
+                else {}
+            ),
+        },
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--run_name", default="controller")
+    parser.add_argument("--num_envs", type=int, default=4096)
+    parser.add_argument("--max_iterations", type=int, default=3500)
+    parser.add_argument(
+        "--max_seconds", type=float, help="Stop at a saved checkpoint after this training wall time"
+    )
+    parser.add_argument("--log_dir", type=Path, help="Explicit output directory for an unattended run")
+    parser.add_argument("--save_interval", type=int, default=100)
+    parser.add_argument("--policy_hz", type=int, default=20, help="Policy rate; must divide 100 Hz.")
+    parser.add_argument("--rollout_s", type=float, default=1.2, help="PPO rollout length per env [s].")
+    parser.add_argument("--curriculum_iterations", type=int, default=300)
+    parser.add_argument("--entropy_coef", type=float, default=0.002)
+    parser.add_argument("--learning_rate", type=float, default=3e-4)
+    parser.add_argument("--lr_schedule", choices=("adaptive", "fixed"), default="fixed")
+    parser.add_argument(
+        "--caps_temporal", type=float, default=0.5, help="CAPS weight on consecutive-action change; 0 off"
+    )
+    parser.add_argument(
+        "--caps_spatial", type=float, default=2.5, help="CAPS weight on action change under obs noise; 0 off"
+    )
+    parser.add_argument(
+        "--caps_sigma", type=float, default=0.05, help="CAPS observation noise std (normalized)"
+    )
+    parser.add_argument(
+        "--init_std", type=float, default=0.5, help="Initial exploration noise std of the valve actions."
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--actor_dims", type=int, nargs="+", default=[128, 128], help="Actor hidden layer widths."
+    )
+    parser.add_argument(
+        "--critic_dims", type=int, nargs="+", default=[256, 256], help="Critic hidden layer widths."
+    )
+    parser.add_argument("--activation", default="tanh", help="Hidden activation of actor and critic.")
+    parser.add_argument("--device", default="cuda:0")
+    model_source = parser.add_mutually_exclusive_group()
+    model_source.add_argument(
+        "--actuator-run", type=Path, help="Use the verified selected MLP from this actuator training run"
+    )
+    model_source.add_argument("--model", type=Path, help="Use an explicit actuator model directory")
+    parser.add_argument("--no_randomize", action="store_true", help="Disable plant perturbations and noise.")
+    parser.add_argument("--resume", help="Checkpoint to continue from (weights and optimizer).")
+    parser.add_argument(
+        "--set", nargs="*", default=[], metavar="KEY=VALUE", help="Override HydraulicControlEnvCfg fields."
+    )
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.learning_rate <= 0:
+        parser.error("--learning_rate must be positive")
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        parser.error("--max_seconds must be positive")
+    if args.save_interval <= 0:
+        parser.error("--save_interval must be positive")
+
+    import torch
+    import yaml
+    from rsl_rl.runners import OnPolicyRunner
+
+    from hydraulic_controller.core import model_fingerprint, sha256
+    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+
+    actuator_training = None
+    if args.actuator_run:
+        selection_path = args.actuator_run / "selection.json"
+        selection = json.loads(selection_path.read_text())
+        args.model = Path(selection["selected"])
+        if model_fingerprint(args.model) != selection["selected_fingerprint"]:
+            raise ValueError("Selected actuator changed since MLP selection; use the original artifact")
+        actuator_training = {
+            "selection_sha256": sha256(selection_path),
+            "dataset_manifest_sha256": selection["dataset_manifest_sha256"],
+            "split_manifest_sha256": selection["split_manifest_sha256"],
+        }
+
+    agent = agent_config(args, args.policy_hz)
+    cfg = HydraulicControlEnvCfg(
+        num_envs=args.num_envs,
+        device=args.device,
+        seed=args.seed,
+        policy_hz=args.policy_hz,
+        randomize=not args.no_randomize,
+        curriculum_steps=args.curriculum_iterations * agent["num_steps_per_env"],
+        tracked_point=tracking_point(args.resume),
+    )
+    for item in args.set:
+        key, _, value = item.partition("=")
+        if key == "model_path" and args.model is not None:
+            parser.error("Use either --set model_path or --model/--actuator-run")
+        if not hasattr(cfg, key):
+            parser.error(f"Unknown environment field: {key}")
+        setattr(cfg, key, type(getattr(cfg, key))(yaml.safe_load(value)))
+    cfg.tracked_point = tracking_point(args.resume, cfg.tracked_point)
+    if args.model is not None:
+        cfg.model_path = str(args.model.resolve())
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    env = HydraulicControlEnv(cfg)
+    log_dir = args.log_dir or (
+        ROOT / "logs/rsl_rl/hydraulic_controller" / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{args.run_name}"
+    )
+    (log_dir / "params").mkdir(parents=True, exist_ok=True)
+    (log_dir / "params/agent.yaml").write_text(yaml.safe_dump(agent, sort_keys=False))
+    (log_dir / "params/env.yaml").write_text(
+        yaml.safe_dump(json.loads(json.dumps(asdict(cfg))), sort_keys=False)
+    )
+    contract = env.contract()
+    if actuator_training is not None:
+        contract["actuator_training"] = actuator_training
+    (log_dir / "controller_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
+    print(f"[INFO] Logging to {log_dir}")
+    print(
+        f"[INFO] {cfg.num_envs} envs at {cfg.policy_hz} Hz, {agent['num_steps_per_env']} steps/env per iteration, "
+        f"observation {env.get_observations()['policy'].shape[1]}, randomize={cfg.randomize}"
+    )
+
+    class TrainingTimeLimit(Exception):
+        pass
+
+    class BudgetRunner(OnPolicyRunner):
+        def save(self, path, infos=None):
+            super().save(path, infos)
+            if args.max_seconds is not None and time.monotonic() - started >= args.max_seconds:
+                raise TrainingTimeLimit
+
+    runner = BudgetRunner(env, copy.deepcopy(agent), str(log_dir), device=args.device)
+    runner.logger.git_status_repos.append(__file__)
+    if args.resume:
+        runner.load(args.resume)
+    started = time.monotonic()
+    reason = "iterations"
+    try:
+        runner.learn(args.max_iterations, init_at_random_ep_len=True)
+    except TrainingTimeLimit:
+        reason = "time_budget"
+        runner.logger.stop_logging_writer()
+        print("[INFO] Time budget reached; checkpoint and optimizer saved", flush=True)
+    (log_dir / "training_result.json").write_text(
+        json.dumps(
+            {
+                "reason": reason,
+                "iteration": runner.current_learning_iteration,
+                "elapsed_s": time.monotonic() - started,
+                "checkpoint": str((log_dir / f"model_{runner.current_learning_iteration}.pt").resolve()),
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

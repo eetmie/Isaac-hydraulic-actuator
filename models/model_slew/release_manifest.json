@@ -1,0 +1,12 @@
+{
+  "source": "IsaacTraining/slew_20261221/train_final.py",
+  "test_seen_at_release": false,
+  "files": {
+    "model_meta.json": "a98eea4f376112f4a86a95c60f09d8ea689053fed76b177d4a8faed5b381073b",
+    "mlp_state_dict.pt": "8dddc31ca60f3833dffb6ebe438868e990b0a79be82ab66cb105c544a5f70ee0",
+    "x_mean.npy": "03425bc123d504a15c243ef7ba50f50ebbee26604c0ea065b223e7bcf6127903",
+    "x_std.npy": "55934b86c39a12e3cdf30aefe1405828e9e677066c287eae66ec09ddab2ee6d0",
+    "y_mean.npy": "1cd3c1ce7118cbf6ab50fac3ac2a68331d71f7e366b5e6242083ff864c308262",
+    "y_std.npy": "251caaaa695c403b565681901da5182687e7c1e74f1b57acb58e000c0d3ecf29"
+  }
+}

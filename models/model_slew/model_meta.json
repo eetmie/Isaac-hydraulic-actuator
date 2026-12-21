@@ -1,0 +1,113 @@
+{
+  "dt": 0.01,
+  "target_mode": "delta_velocity",
+  "hist_q": 1,
+  "hist_qdot": 11,
+  "hist_u": 21,
+  "qdot_stride": 1,
+  "u_stride": 3,
+  "hist_q_sec": 0.0,
+  "hist_qdot_sec": 0.1,
+  "hist_u_sec": 0.6000000000000001,
+  "include_q": false,
+  "time_col": "timestamp",
+  "u_cols": [
+    "combined_cmd_rotate"
+  ],
+  "q_cols": [
+    "joint_pos_slew"
+  ],
+  "qdot_cols": [
+    "joint_vel_slew"
+  ],
+  "units": {
+    "timestamp_raw": "s",
+    "joint_position": "rad",
+    "joint_velocity": "rad/s",
+    "command": "normalized_-1_to_1"
+  },
+  "model": {
+    "hidden": [
+      64,
+      64
+    ],
+    "activation": "tanh",
+    "in_dim": 32,
+    "out_dim": 1,
+    "target": "delta_velocity"
+  },
+  "version": "Slew-V2",
+  "heading_invariant": true,
+  "simulation_joint_names": [
+    "revolute_carriage"
+  ],
+  "training": {
+    "data": "complete_dataset (dataset.json sha256 cfeca2199a45ad8c3236e0d898cd710a24f72476147476170276d512d1eadc77), slew recordings: 20260907_183614_slew, 20261221_134025_779459_872133_1_slew, 20261221_151216_859671_881531_1_slew_reach, 20261221_151529_359939_881531_2_slew_reach, 20261221_151709_49981_881531_3_slew_reach, 20261221_151837_789765_881531_4_slew_reach, 20261221_152105_559362_881531_5_slew_reach, 20261221_152327_459659_881531_6_slew_reach, 20261221_152428_600097_881531_7_slew_reach, 20261221_152611_339876_881531_8_slew_reach, 20261221_152659_299228_881531_9_slew_reach, 20261221_152726_979445_881531_10_slew_reach, 20261221_152923_130177_881531_11_slew_reach, 20261221_153047_809335_881531_12_slew_reach, 20261221_153231_979872_881531_13_slew_reach, 20261221_153403_359445_881531_14_slew_reach, 20261221_153603_609337_881531_15_slew_reach, 20261221_153738_509336_881531_16_slew_reach, 20261221_153846_959606_881531_17_slew_reach, 20261221_153946_509549_881531_18_slew_reach, 20261221_154049_240079_881531_19_slew_reach, 20261221_154200_730179_881531_20_slew_reach",
+    "label": "base gyro z (canonical_gyro_dps[:,0,2]), rad/s",
+    "split": "first 90% of each chunk train, last 10% dev (checkpoint selection)",
+    "recipe": "one-step Adam 1e-3 x60 epochs, then rollout fine-tune horizon 1 s, 2000 steps, lr 1e-4, loss velocity MSE + path error; equilibrium calibration of last-layer bias",
+    "seed": 3,
+    "selection": "zero rest drift, then lowest 10 s free-run path error on heightmap_tests_complete digging episodes",
+    "results": {
+      "V1": {
+        "hm_path": 0.061901576817035675,
+        "hm_vrmse": 0.04510916396975517,
+        "hm_active_path": 0.09338237345218658,
+        "hm_active_vrmse": 0.05591096356511116,
+        "hm_trans_path": 0.02480720914900303,
+        "hm_trans_vrmse": 0.06522918492555618,
+        "rest": 0.0
+      },
+      "1": {
+        "hm_path": 0.05252964794635773,
+        "hm_vrmse": 0.03706816956400871,
+        "hm_active_path": 0.07970110327005386,
+        "hm_active_vrmse": 0.04662800207734108,
+        "hm_trans_path": 0.013974787667393684,
+        "hm_trans_vrmse": 0.035408418625593185,
+        "rest": 0.0,
+        "dev_path_rad": 0.037529829889535904
+      },
+      "2": {
+        "hm_path": 0.05377652868628502,
+        "hm_vrmse": 0.03730553388595581,
+        "hm_active_path": 0.08183836936950684,
+        "hm_active_vrmse": 0.047039467841386795,
+        "hm_trans_path": 0.011199545115232468,
+        "hm_trans_vrmse": 0.027990004047751427,
+        "rest": 0.0,
+        "dev_path_rad": 0.04323941841721535
+      },
+      "3": {
+        "hm_path": 0.05196734517812729,
+        "hm_vrmse": 0.03674456104636192,
+        "hm_active_path": 0.07846947759389877,
+        "hm_active_vrmse": 0.046197310090065,
+        "hm_trans_path": 0.014500562101602554,
+        "hm_trans_vrmse": 0.035273272544145584,
+        "rest": 0.0,
+        "dev_path_rad": 0.04339924082159996
+      },
+      "4": {
+        "hm_path": 0.0664094090461731,
+        "hm_vrmse": 0.04061653092503548,
+        "hm_active_path": 0.0889044851064682,
+        "hm_active_vrmse": 0.04893741384148598,
+        "hm_trans_path": 0.012884117662906647,
+        "hm_trans_vrmse": 0.033174291253089905,
+        "rest": 0.02966,
+        "dev_path_rad": 0.04344002902507782
+      },
+      "5": {
+        "hm_path": 0.053862977772951126,
+        "hm_vrmse": 0.037527114152908325,
+        "hm_active_path": 0.08209878206253052,
+        "hm_active_vrmse": 0.04720481485128403,
+        "hm_trans_path": 0.015029904432594776,
+        "hm_trans_vrmse": 0.03550582379102707,
+        "rest": 0.0,
+        "dev_path_rad": 0.041124820709228516
+      }
+    }
+  }
+}

@@ -1,132 +1,104 @@
 # Learned hydraulic actuators for Isaac Lab
 
-A small excavator demo driven by learned hydraulic dynamics: **V5 for boom, arm,
-bucket and carriage pitch**, plus an independent **slew MLP**. Both predict velocity
-increments at 100 Hz; the simulator integrates the resulting velocities into joint
-positions.
+A small excavator in Isaac Lab driven by learned hydraulics. An **actuator MLP** (`model_booms`) predicts
+boom, arm, bucket and carriage-pitch motion from valve commands at 100 Hz, and a **PPO controller**
+trained on that plant turns bucket velocity requests into valve commands. The same controller runs on
+the real machine. A separate **slew MLP** (`model_slew`) is included with its trainer.
 
 Idea from Egli, P. and Hutter, M. (2020) 'Towards RL-Based Hydraulic Excavator Automation'. Great paper!
 
-## Run the demo
+## Run the draw demo
 
-Tested with **Isaac Lab 3.0 / Isaac Sim 6.0.1**. Clone this repository into
-`IsaacLab/scripts/Isaac-hydraulic-actuator`, activate your Isaac environment, and
-run this command **from the Isaac Lab root**:
+Tested with **Isaac Lab 3.0.0 / Isaac Sim 6.2** on Linux, run with [uv](https://docs.astral.sh/uv/).
+Clone this repository into `IsaacLab/scripts/Isaac-hydraulic-actuator` and run from the Isaac Lab root:
 
-```bat
-isaaclab.bat -p scripts/isaac-hydraulic-actuator/sim.py --model scripts\Isaac-hydraulic-actuator\models\arm_v5 --slew-model scripts\Isaac-hydraulic-actuator\models\slew
+```bash
+uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode draw
 ```
 
-The Kit window opens in NN mode. Connect an Xbox-compatible controller:
+The first run downloads Isaac Sim (about 20 GB). Draw a stroke in the drawing window and the bucket edge
+follows it; the speed slider sets the cruise speed. Draw mode holds the starting bucket angle, so the
+window shades what the arm cannot reach, and rejected strokes say why.
 
-| Control | Action |
-| --- | --- |
-| Right stick Y | Boom valve |
-| Left stick Y | Arm valve |
-| Right stick X | Bucket/tool valve |
-| Left stick X | Slew valve |
-| A | Toggle learned hydraulics / manual joint velocities |
-| B | Reset to the starting pose |
+Other modes: `--mode circle` drives a circle automatically, and `--mode benchmark --viz none` scores the
+controller headless on held commands, 50 mm circles and lines, under nominal and perturbed valves
+(results under `runs/controller_benchmark`). Pass `--checkpoint path/to/model_N.pt` to run your own policy.
 
-## Example rollouts
+## How good is it?
 
-![V5 free-running rollouts against recorded IMU angles](media/example_rollout.png)
+![Free-running booms model rollouts against recorded IMU angles](media/actuator_rollout.png)
 
-Three fixed 10-second windows from the new held-out recording. Each rollout uses
-measured initial history and recorded valve commands, then feeds back its own
-predictions with **no later measured-state correction**. These are offline neural
-rollouts; Isaac's direct integration was checked against the same calculation.
-The middle window deliberately retains a substantial bucket tracking error.
+Three 10-second windows from held-out recordings. The actuator MLP gets the recorded valve commands and
+feeds back its own predictions, with **no measured-state correction** after the start.
 
-Note that I'm using hobby grade, uncalibrated ISM330 IMU's. Industry grade 3D systems (Leica, Novatron, and such) will prob lead to _much_ better results.
+| Held-out path error | 1 s | 10 s | 30 s |
+| --- | ---: | ---: | ---: |
+| `model_booms` (boom, arm, bucket) | 0.41° | 2.31° | 4.65° |
+| `model_slew` | | 3.0° | |
+
+Booms: mean boom/arm/bucket path error over 200 windows from 4 recordings the model never saw. Slew: mean
+over 10-second windows of separate digging recordings with the arm moving. Errors are relative to
+hobby-grade, uncalibrated ISM330 IMUs, not external ground truth.
 
 ## Included models
 
-| Model directory | Motion outputs | Hidden layers | Parameters |
-| --- | --- | --- | ---: |
-| `models/arm_v5` | Boom, arm, bucket, carriage pitch | 512 / 512 / 384, ReLU | 579,972 |
-| `models/arm_v4` | Boom, arm, bucket, carriage pitch | 512 / 512 / 384, ReLU | 579,972 |
-| `models/slew` | Slew | 32 / 32, tanh | 2,145 |
+| Directory | What | Parameters |
+| --- | --- | ---: |
+| `models/model_booms` | Actuator MLP: boom, arm, bucket, carriage pitch (776/530/402/23/14, ReLU) | 815k |
+| `models/model_booms_v5` | Older actuator MLP, used only as a second PPO training plant | 696k |
+| `models/model_slew` | Slew MLP (64/64, tanh) | 6k |
+| `models/controller` | PPO valve controller (actor 128/128, tanh, 20 Hz), the one running on the real machine | 40k |
 
+Each actuator directory holds its weights, normalization arrays, metadata and a SHA-256 release manifest.
+The controller's `controller_contract.json` pins the exact actuator and USD it was trained with, and its
+`params/` holds the full training configuration.
 
-| Held-out endpoint MAE | 10 seconds | 30 seconds |
-| --- | ---: | ---: |
-| V5 arm, new IMUs | 2.73° | 5.27° |
-| V5 arm, older IMUs corrected offline | 3.11° | 5.70° |
-| V4 arm, new IMUs | 3.49° | 6.78° |
-| V4 arm, older IMUs corrected offline | 3.71° | 6.17° |
-| Slew (gyro only, tiny dataset!) | 9.23° | 21.11° |
+## Train your own
 
-Arm errors average the three hydraulic joint endpoints across disjoint windows;
-pitch is excluded from that metric. Each arm row uses one held-out recording.
-Slew uses a separate recording containing partial turns, so full-turn hardware
-accuracy is still unmeasured. These errors are relative to IMU measurements,
-not external ground truth. Bucket drift and imperfect pitch oscillations remain.
+**Actuator MLPs.** The dataset is on Hugging Face:
+[eetmie/excavator-hydraulic-actuator](https://huggingface.co/datasets/eetmie/excavator-hydraulic-actuator).
+From this repository's directory (about 300 MB):
 
-Each model directory contains its weights, normalization arrays, channel/architecture
-metadata, and a release manifest with SHA-256 hashes. No dataset download or
-training step is needed to run the demo.
+```bash
+uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --repo-type dataset \
+    --include dataset.json --include "training/*" --include "recordings/*slew*/imu.npz" \
+    --local-dir dataset/complete_dataset
 
-## How integration works
-
-At each 0.01 s step, the network predicts a velocity increment:
-
-```text
-velocity_next = velocity + model(position, velocity_history, valve_history)
-position_next = position + 0.01 * velocity_next
+uv run --project ../.. python -m training.prepare --out runs/booms
+uv run --project ../.. python -m training.train_booms train --out runs/booms --scratch
+uv run --project ../.. python -m training.train_slew --out runs/slew
 ```
 
-V4 and V5 select `direct` integration automatically. The learned joints are written
-directly into simulation; their physical drives and carriage springs are disabled
-so they do not fight the predicted motion. This demo models free motion and does
-not provide a validated contact or digging-force response. Arm limits still apply,
-and a held valve at an end stop cannot induce a learned rebound.
+**PPO controller.** No simulator is launched: the frozen actuator MLPs are the plant, and 4096
+environments run as batched Torch on the GPU. With no options, `train_controller.py` trains with the
+exact settings of `models/controller` (about 45 minutes on a laptop GPU):
 
-The assets include the tested target-drive gains: arm 2400 N·m/rad and
-120 N·m·s/rad; slew 600 N·m/rad and 40 N·m·s/rad. The alternative `target`
-integration route remains available for compatible three-joint models; V4 and V5 require
-`direct`.
-
-For direct Python use, only NumPy and PyTorch are needed. From the Isaac Lab root:
-
-```python
-import sys
-import numpy as np
-
-sys.path.insert(0, "scripts/Isaac-hydraulic-actuator")
-from actuators import HydraulicActuatorNet
-
-model = HydraulicActuatorNet("scripts/Isaac-hydraulic-actuator/models/arm_v5", sim_dt=0.01)
-model.reset()
-q = np.array([-0.5498, 1.2549, -0.7540, 0.0], dtype=np.float32)  # rad: boom, arm, bucket, pitch
-v = np.zeros(4, dtype=np.float32)                              # rad/s
-u = np.array([0.2, 0.0, 0.0], dtype=np.float32)                # valves: boom, arm, bucket
-for _ in range(100):
-    v = model.predict_velocity(q, v, u)
-    q = q + model.dt * v
+```bash
+uv run --project ../.. python train_controller.py --run_name my_controller
 ```
 
-This minimal loop starts with zero command/velocity history and omits the demo's
-joint-limit handling. Slew uses another `HydraulicActuatorNet` instance with
-one position, one velocity and one valve channel.
+Design choices that matter on the real machine:
+
+- **Smooth valves.** CAPS action smoothness (Mysore et al. 2021) in the PPO loss, plus an L1 + L2 penalty on
+  valve change per policy step, keeps valve travel low. Without them the policy dithers around the
+  deadband and drives the actuator model far outside its data.
+- **Two plants, hidden perturbations.** Half the environments run `model_booms`, half `model_booms_v5`, and
+  each episode draws a valve gain (±10 %), offset (±0.02), 0–20 ms delays and sensor noise. The critic
+  sees them; the policy does not.
+- **Pivot tracking.** The policy tracks the bucket pivot, so bucket rotation does not disturb the linear
+  motion; requests and errors are still at the bucket edge.
+- **Position loop outside the policy.** Draw and circle modes command `v_ref + kp·(x_ref − x)` with
+  `kp = 3`, as in Egli & Hutter (RA-L 2022).
 
 ## Repository layout
 
-- `sim.py`, `sim_common.py`, `endstop_guard.py`: excavator demo and joint configuration.
-- `actuators/`: reusable MLP inference and direct/target integration.
-- `assets/`: self-contained bucket/gripper USDs; V4 and V5 select the pitch-capable `_rocking` variants.
-- `models/`: the selected V4, V5 and slew releases only.
-- `training/`: reusable CSV/LeRobot training, evaluation, and regression checks.
-- `media/`: the README rollout figure.
+- `run_controller.py`: draw, circle and benchmark demo.
+- `train_controller.py`, `hydraulic_controller/`: PPO environment, CAPS, plant, kinematics, policy loading.
+- `training/`: dataset split (`prepare.py`) and the actuator MLP trainers.
+- `actuators/`: MLP inference (`HydraulicActuatorNet`), NumPy and PyTorch only.
+- `assets/`: self-contained excavator USDs.
+- `tests/`: `uv run --project ../.. python -m pytest`.
 
-The generic trainer is a baseline training tool, not the
-complete V4/V5 fine-tuning recipe. To inspect its options or check the release:
-
-```powershell
-.\isaaclab.bat -p scripts\Isaac-hydraulic-actuator\training\train.py --help
-.\isaaclab.bat -p scripts\Isaac-hydraulic-actuator\training\eval.py --help
-.\isaaclab.bat -p -m pytest scripts\Isaac-hydraulic-actuator\training -q
-```
-
-Development formatting and checks use `pre-commit run --all-files` from this
-repository's root. License: [Apache-2.0](LICENSE). Files carrying an Isaac Lab `SPDX-License-Identifier: BSD-3-Clause` header keep that license.
+Everything here is free-space motion in simulation; digging and contact forces are not modelled.
+Development checks use `uvx pre-commit run --all-files`. License: [Apache-2.0](LICENSE). Files carrying an
+Isaac Lab `SPDX-License-Identifier: BSD-3-Clause` header keep that license.
