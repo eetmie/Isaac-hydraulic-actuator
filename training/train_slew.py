@@ -1,13 +1,15 @@
-"""Train the slew MLP (models/model_slew) from the complete dataset.
+"""Train the slew MLP (models/model_slew) from a canonical prepared split.
 
-Uses every recording that drives the slew valve. Input: the last 11 base gyro-z rates and the
-last 21 slew commands (every 3rd sample, 0.6 s), newest first. Target: the next rate minus the
-current one. Heading is not an input, so the model is the same at every slew angle.
+Uses the frozen split and verified chunks from ``training.prepare``. Input: the last 11 base
+gyro-z rates and the last 21 slew commands (every 3rd sample, 0.6 s), newest first. Target: the
+next rate minus the current one. Heading is not an input, so the model is the same at every slew
+angle. Gyro rates are read from each recording's IMU file in the dataset root recorded by the
+prepared split manifest.
 
-    uv run --project ../.. python -m training.train_slew --out runs/slew
+    uv run --project ../.. python -m training.prepare --out runs/booms
+    uv run --project ../.. python -m training.train_slew --prepared runs/booms --out runs/slew
 
-The last 10% of each chunk is held out to pick the checkpoint. The result is written to
-``--out/model`` in the same format as models/model_slew.
+The result is written to ``--out/model`` in the same format as models/model_slew.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -26,24 +29,139 @@ ROOT = Path(__file__).resolve().parents[1]
 HV, HU, STRIDE = 11, 21, 3  # gyro taps, command taps, command stride
 WARM = (HU - 1) * STRIDE  # samples of history before the first prediction
 REST_LIMIT = 1e-3  # rad/s after 10 s at zero command from rest
+SPLITS = ("train", "dev", "test")
+SLEW_FIELDS = ("u_rotate", "source_raw_row", "source_control_row", "command_timestamp_s", "state_age_s")
+ACTIVITY_THRESHOLD = 0.05
+ACTIVITY_MIN_FRACTION = 0.05
+TIMESTAMP_TOLERANCE_S = 1e-6
 
 
-def load(dataset: Path):
-    """One (v, u) pair of float32 arrays per slew training chunk; v is base gyro z [rad/s]."""
-    manifest = json.loads((dataset / "dataset.json").read_text())
-    segments = []
-    for rec in manifest["recordings"]:
-        chunks = [np.load(dataset / p) for p in rec["training_paths"]]
-        if not chunks or max(np.mean(np.abs(c["u_rotate"]) > 0.05) for c in chunks) < 0.05:
-            continue  # slew valve not exercised
-        imu = dataset / rec["imu"]
-        if not imu.exists():
-            raise FileNotFoundError(f"{imu} missing: download recordings/*/imu.npz (see README)")
-        gz = np.deg2rad(np.load(imu)["canonical_gyro_dps"][:, 0, 2].astype(np.float64))
-        for c in chunks:
-            segments.append((gz[c["source_raw_row"]].astype(np.float32), c["u_rotate"].astype(np.float32)))
-    if not segments:
-        raise ValueError("No slew recordings found")
+@dataclass(frozen=True)
+class SlewSegment:
+    """One active prepared slew chunk, with its derived gyro rates and source rows."""
+
+    recording: str
+    chunk: str
+    split: str
+    v: np.ndarray
+    u: np.ndarray
+    rows: np.ndarray
+
+
+def _digest_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _validate_slew_arrays(data: dict, name: str, row: dict) -> dict:
+    t = data["t"]
+    if t.ndim != 1 or t.size < 1:
+        raise ValueError(f"Invalid timestamp shape for {name}")
+    n = t.size
+    if not np.isfinite(t).all() or (n > 1 and not np.allclose(np.diff(t), 0.01, atol=1e-9, rtol=0)):
+        raise ValueError(f"Chunk is not contiguous 100 Hz: {name}")
+    missing = [key for key in SLEW_FIELDS if key not in data]
+    if missing:
+        raise ValueError(f"Chunk missing slew fields ({', '.join(missing)}): {name}")
+    arrays = {}
+    for key in SLEW_FIELDS:
+        value = data[key]
+        if value.shape != (n,):
+            raise ValueError(f"Invalid {key} shape {value.shape} for {name}")
+        if not np.issubdtype(value.dtype, np.number) or not np.isfinite(value).all():
+            raise ValueError(f"Non-finite or non-numeric {key}: {name}")
+        arrays[key] = value
+    u_rotate = arrays["u_rotate"]
+    if u_rotate.min() < -1.0 or u_rotate.max() > 1.0:
+        raise ValueError(f"u_rotate outside [-1, 1]: {name}")
+    for key, limit_key in (("source_raw_row", "raw_rows"), ("source_control_row", "control_rows")):
+        rows = arrays[key]
+        if not np.issubdtype(rows.dtype, np.integer) and not np.array_equal(rows, np.floor(rows)):
+            raise ValueError(f"Non-integer {key}: {name}")
+        if rows.min() < 0:
+            raise ValueError(f"Negative {key}: {name}")
+        if np.any(np.diff(rows) < 0):
+            raise ValueError(f"Decreasing {key}: {name}")
+        limit = row.get(limit_key)
+        if limit is not None and rows.max() >= limit:
+            raise ValueError(f"{key} outside recorded {limit_key}={limit}: {name}")
+    if np.any(np.diff(arrays["command_timestamp_s"]) < -TIMESTAMP_TOLERANCE_S):
+        raise ValueError(f"Decreasing command_timestamp_s: {name}")
+    if arrays["state_age_s"].min() < 0:
+        raise ValueError(f"Negative state_age_s: {name}")
+    return arrays
+
+
+def load(prepared: Path, dataset: Path | None = None) -> dict[str, list[SlewSegment]]:
+    """Load active SlewSegments from a frozen prepared split; IMU comes from the dataset root."""
+    prepared = Path(prepared)
+    manifest_path = prepared / "split_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"{manifest_path} missing; run training.prepare first")
+    manifest = json.loads(manifest_path.read_text())
+    if dataset is None:
+        if not manifest.get("dataset"):
+            raise ValueError("Prepared manifest has no dataset root; pass --dataset")
+        dataset = Path(manifest["dataset"])
+    root = Path(dataset).resolve()
+    segments: dict[str, list[SlewSegment]] = {split: [] for split in SPLITS}
+    gyro_cache: dict[tuple[Path, str | None], np.ndarray] = {}
+    for row in manifest.get("chunks", []):
+        split = row.get("split")
+        if split not in segments:
+            raise ValueError(f"Unknown split {split!r} for chunk {row.get('source')}")
+        name = Path(row["source"]).name
+        chunk_path = prepared / "data" / split / name
+        if not chunk_path.is_file():
+            raise FileNotFoundError(f"Prepared {split} chunk missing: {chunk_path}")
+        if _digest_file(chunk_path) != row.get("sha256"):
+            raise ValueError(f"Prepared chunk checksum mismatch: {name}")
+        with np.load(chunk_path, allow_pickle=False) as c:
+            if "t" not in c.files:
+                raise ValueError(f"Chunk missing t: {name}")
+            data = {key: c[key] for key in ("t",) + SLEW_FIELDS if key in c.files}
+        arrays = _validate_slew_arrays(data, name, row)
+        u_rotate = arrays["u_rotate"].astype(np.float32)
+        if float(np.mean(np.abs(u_rotate) > ACTIVITY_THRESHOLD)) < ACTIVITY_MIN_FRACTION:
+            continue
+        rows = arrays["source_raw_row"].astype(np.int64)
+        imu_name = row.get("imu")
+        if not imu_name:
+            raise FileNotFoundError(f"{name} is active but recording {row.get('recording')} has no imu path")
+        relative_imu = Path(imu_name)
+        if relative_imu.is_absolute():
+            raise ValueError(f"IMU path must be relative to the dataset root: {imu_name}")
+        imu_path = (root / relative_imu).resolve()
+        if not imu_path.is_relative_to(root):
+            raise ValueError(f"IMU path escapes dataset root: {imu_name}")
+        cache_key = (imu_path, row.get("imu_sha256"))
+        if cache_key not in gyro_cache:
+            if not imu_path.is_file():
+                raise FileNotFoundError(f"{imu_path} missing: download recordings/*/imu.npz (see README)")
+            expected_imu = row.get("imu_sha256")
+            if expected_imu is not None and _digest_file(imu_path) != expected_imu:
+                raise ValueError(f"IMU checksum mismatch: {imu_name}")
+            with np.load(imu_path, allow_pickle=False) as imu_data:
+                if "canonical_gyro_dps" not in imu_data.files:
+                    raise ValueError(f"Missing canonical_gyro_dps: {imu_name}")
+                gyro = imu_data["canonical_gyro_dps"]
+            if gyro.ndim != 3 or gyro.shape[1:] != (4, 3) or not np.isfinite(gyro).all():
+                raise ValueError(f"Invalid canonical_gyro_dps: {imu_name}")
+            gyro_cache[cache_key] = gyro
+        gyro = gyro_cache[cache_key]
+        if rows.size and rows.max() >= gyro.shape[0]:
+            raise ValueError(f"source_raw_row out of bounds for {name}: {int(rows.max())} >= {gyro.shape[0]}")
+        gz = np.deg2rad(gyro[:, 0, 2].astype(np.float64))
+        segments[split].append(
+            SlewSegment(
+                recording=row.get("recording"),
+                chunk=name,
+                split=split,
+                v=gz[rows].astype(np.float32),
+                u=u_rotate,
+                rows=rows,
+            )
+        )
     return segments
 
 
@@ -195,7 +313,8 @@ def save(model, out: Path, info: dict):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", type=Path, default=ROOT / "dataset/complete_dataset")
+    p.add_argument("--prepared", type=Path, default=ROOT / "runs/booms")
+    p.add_argument("--dataset", type=Path, default=None, help="Override IMU dataset root from the manifest")
     p.add_argument("--out", type=Path, default=ROOT / "runs/slew")
     p.add_argument("--hidden", type=int, nargs="+", default=[64, 64])
     p.add_argument("--seed", type=int, default=3)
@@ -203,15 +322,28 @@ def main():
     p.add_argument("--steps", type=int, default=2000, help="free-run fine-tuning steps")
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
-    segments = load(args.dataset)
-    print(f"{len(segments)} slew chunks, {sum(len(v) for v, _ in segments) / 6000:.1f} min", flush=True)
+    segments_by_split = load(args.prepared, args.dataset)
+    for split in SPLITS:
+        segs = segments_by_split[split]
+        print(f"{split}: {len(segs)} chunks, {sum(len(s.v) for s in segs)} rows", flush=True)
+    segments = [(s.v, s.u) for s in segments_by_split["train"]]
+    if not segments:
+        raise ValueError("No active train slew chunks in the prepared split")
+    print(f"{len(segments)} slew train chunks, {sum(len(v) for v, _ in segments) / 6000:.1f} min", flush=True)
     model, dev = train(segments, args)
     drift = model.rest_drift()
+    manifest = json.loads((args.prepared / "split_manifest.json").read_text())
+    dataset_root = args.dataset if args.dataset is not None else Path(manifest["dataset"])
+    dataset_manifest = dataset_root / "dataset.json"
     info = dict(
         seed=args.seed,
         dev_path_rad=dev,
         rest_drift_rad_s=drift,
-        dataset_sha256=hashlib.sha256((args.dataset / "dataset.json").read_bytes()).hexdigest(),
+        dataset_sha256=_digest_file(dataset_manifest) if dataset_manifest.is_file() else None,
+        split_manifest_sha256=_digest_file(args.prepared / "split_manifest.json"),
+        prepared=str(args.prepared.resolve()),
+        split_chunks={split: len(segments_by_split[split]) for split in SPLITS},
+        split_rows={split: sum(len(s.v) for s in segments_by_split[split]) for split in SPLITS},
     )
     save(model, args.out / "model", info)
     print(json.dumps(info), flush=True)
