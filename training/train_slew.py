@@ -12,7 +12,12 @@ dataset root recorded by the prepared split manifest.
     uv run --project ../.. python -m training.prepare --out runs/booms
     uv run --project ../.. python -m training.train_slew --prepared runs/booms --out runs/slew
 
-The result is written to ``--out/model`` in the same format as models/model_slew.
+Checkpoints (the calibrated post-regression model at step 0, every ``--eval_every`` fine-tuning
+steps, and the final step) are scored on the dev 10 s free-run path error and rest drift. Selection
+minimizes ``selection_key(rest_drift, path_error)``, preferring rest drift within ``REST_LIMIT``,
+then the lowest dev path error, then the lower rest drift. The selected state is restored and
+calibrated at rest before returning. The result is written to ``--out/model`` in the packaged
+Slew-V2 metadata schema, recording the prepared group split and selection rule/metrics.
 """
 
 from __future__ import annotations
@@ -36,6 +41,17 @@ MIN_EVAL_ROWS = WARM + EVAL_LENGTH + 2  # minimum rows for one dev window
 FIT_LENGTH, FIT_STRIDE = 100, 7  # 1 s free-run windows for fine-tuning
 REST_LIMIT = 1e-3  # rad/s after 10 s at zero command from rest
 SPLITS = ("train", "dev", "test")
+MODEL_VERSION = "Slew-V2"
+SPLIT_DESCRIPTION = (
+    "prepared recording/collection-group split from split_manifest.json (disjoint train/dev/test "
+    "groups; no per-chunk temporal tail holdout); dev split drives checkpoint selection"
+)
+LABEL_DESCRIPTION = "base gyro z (canonical_gyro_dps[:,0,2]), rad/s"
+SELECTION_RULE = (
+    "minimize (float(rest_drift_rad_s > REST_LIMIT), dev_path_rad, rest_drift_rad_s): prefer rest "
+    f"drift within REST_LIMIT (<= {REST_LIMIT:g} rad/s), then lowest 10 s dev path error, then "
+    "lower rest drift"
+)
 SLEW_FIELDS = ("u_rotate", "source_raw_row", "source_control_row", "command_timestamp_s", "state_age_s")
 ACTIVITY_THRESHOLD = 0.05
 ACTIVITY_MIN_FRACTION = 0.05
@@ -321,8 +337,48 @@ def _validate_splits(train_segments, dev_segments):
         )
 
 
+def selection_key(rest_drift, path_error):
+    """Selection ordering key (lower is better): rest-limit penalty, dev path error, rest drift."""
+    return (float(rest_drift > REST_LIMIT), path_error, rest_drift)
+
+
+def _evaluate_checkpoint(model, dev, step, best_key):
+    """Calibrate at rest, score on dev windows, log the result, and report whether it wins."""
+    model.calibrate_rest()
+    score = path_error(model, dev)
+    drift = model.rest_drift()
+    key = selection_key(drift, score)
+    selected = key < best_key
+    print(
+        json.dumps(
+            {
+                "step": step,
+                "dev_path_rad": round(score, 4),
+                "rest_drift_rad_s": round(drift, 6),
+                "selected": bool(selected),
+            }
+        ),
+        flush=True,
+    )
+    return score, drift, key, selected
+
+
+def _clone_state(model):
+    return {name: param.detach().clone() for name, param in model.net.state_dict().items()}
+
+
 def train(train_segments, dev_segments, args):
+    """Fit, fine-tune, and select the slew model, returning ``(model, metrics, train_summary)``.
+
+    Evaluates the calibrated model after regression at step 0, every ``args.eval_every``
+    fine-tuning steps, and the final step, including when ``args.steps == 0`` or is not a multiple
+    of ``args.eval_every``. Selection minimizes ``selection_key(rest_drift, path_error)`` on the
+    dev 10 s free-run windows. The best state is restored and calibrated at rest before returning.
+    """
     _validate_splits(train_segments, dev_segments)
+    eval_every = int(args.eval_every)
+    if eval_every <= 0:
+        raise ValueError("eval_every must be a positive integer")
     torch.manual_seed(args.seed)
     pairs = list(_segment_arrays(train_segments))
     k = [np.arange(WARM, len(v) - 1) for v, _ in pairs]
@@ -342,13 +398,15 @@ def train(train_segments, dev_segments, args):
             opt.zero_grad()
             loss.backward()
             opt.step()
-    model.calibrate_rest()
 
-    # 2) Free-run fine-tuning over 1 s; keep the best checkpoint on 10 s dev rollouts.
+    # 2) Free-run fine-tuning over 1 s; keep the best calibrated checkpoint on 10 s dev rollouts.
     H, U, T = windows(train_segments, FIT_LENGTH, FIT_STRIDE, args.device)
     dev = windows(dev_segments, EVAL_LENGTH, EVAL_STRIDE, args.device)
+    best_key = (float("inf"), float("inf"), float("inf"))
+    score, drift, best_key, _ = _evaluate_checkpoint(model, dev, 0, best_key)
+    best_state = _clone_state(model)
+    best_metrics = {"dev_path_rad": score, "rest_drift_rad_s": drift, "selection_step": 0}
     opt = torch.optim.Adam(model.net.parameters(), 1e-4)
-    best, state = float("inf"), None
     for step in range(1, args.steps + 1):
         idx = torch.randint(len(H), (256,), device=args.device)
         err = model.rollout(H[idx], U[idx], FIT_LENGTH) - T[idx]
@@ -357,18 +415,27 @@ def train(train_segments, dev_segments, args):
         opt.zero_grad()
         loss.backward()
         opt.step()
-        if step % 100 == 0 or step == args.steps:
-            model.calibrate_rest()
-            score = path_error(model, dev)
-            print(json.dumps({"step": step, "dev_path_rad": round(score, 4)}), flush=True)
-            if score < best:
-                best, state = score, {n: p.clone() for n, p in model.net.state_dict().items()}
-    model.net.load_state_dict(state)
+        if step % eval_every == 0 or step == args.steps:
+            score, drift, key, selected = _evaluate_checkpoint(model, dev, step, best_key)
+            if selected:
+                best_key = key
+                best_state = _clone_state(model)
+                best_metrics = {
+                    "dev_path_rad": score,
+                    "rest_drift_rad_s": drift,
+                    "selection_step": step,
+                }
+    model.net.load_state_dict(best_state)
     model.calibrate_rest()
-    return model, best, _train_summary(train_segments, dev_segments)
+    return (
+        model,
+        {**best_metrics, "selection_rule": SELECTION_RULE},
+        _train_summary(train_segments, dev_segments),
+    )
 
 
 def save(model, out: Path, info: dict):
+    """Write the six Slew-V2 model files and metadata JSON with training/selection provenance."""
     out.mkdir(parents=True, exist_ok=True)
     torch.save({k: v.cpu() for k, v in model.net.state_dict().items()}, out / "mlp_state_dict.pt")
     for name, a in (("x_mean", model.xm), ("x_std", model.xs), ("y_mean", model.ym), ("y_std", model.ys)):
@@ -389,7 +456,12 @@ def save(model, out: Path, info: dict):
         "u_cols": ["combined_cmd_rotate"],
         "q_cols": ["joint_pos_slew"],
         "qdot_cols": ["joint_vel_slew"],
-        "units": {"joint_position": "rad", "joint_velocity": "rad/s", "command": "normalized_-1_to_1"},
+        "units": {
+            "timestamp_raw": "s",
+            "joint_position": "rad",
+            "joint_velocity": "rad/s",
+            "command": "normalized_-1_to_1",
+        },
         "model": {
             "hidden": list(model.hidden),
             "activation": "tanh",
@@ -397,7 +469,7 @@ def save(model, out: Path, info: dict):
             "out_dim": 1,
             "target": "delta_velocity",
         },
-        "version": "slew",
+        "version": MODEL_VERSION,
         "heading_invariant": True,
         "simulation_joint_names": ["revolute_carriage"],
         "training": info,
@@ -405,6 +477,13 @@ def save(model, out: Path, info: dict):
     (out / "model_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     files = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(out.iterdir())}
     (out / "release_manifest.json").write_text(json.dumps({"files": files}, indent=2) + "\n")
+
+
+def _positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}")
+    return number
 
 
 def main():
@@ -416,6 +495,12 @@ def main():
     p.add_argument("--seed", type=int, default=3)
     p.add_argument("--epochs", type=int, default=60, help="one-step regression epochs")
     p.add_argument("--steps", type=int, default=2000, help="free-run fine-tuning steps")
+    p.add_argument(
+        "--eval_every",
+        type=_positive_int,
+        default=100,
+        help="checkpoint evaluation interval during free-run fine-tuning (step 0 and final always scored)",
+    )
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
     segments_by_split = load(args.prepared, args.dataset)
@@ -426,8 +511,8 @@ def main():
             flush=True,
         )
     train_segs, dev_segs = segments_by_split["train"], segments_by_split["dev"]
-    model, dev, train_data = train(train_segs, dev_segs, args)
-    drift = model.rest_drift()
+    model, metrics, train_data = train(train_segs, dev_segs, args)
+    drift = metrics["rest_drift_rad_s"]
     manifest = json.loads((args.prepared / "split_manifest.json").read_text())
     dataset_root = args.dataset if args.dataset is not None else Path(manifest["dataset"])
     dataset_manifest = dataset_root / "dataset.json"
@@ -439,10 +524,26 @@ def main():
         "dev": train_data["dev"],
         "test": test_data,
     }
+    recipe = (
+        f"one-step Adam 1e-3 x{args.epochs} epochs; free-run fine-tune horizon 1 s, {args.steps} "
+        f"steps, lr 1e-4, loss velocity MSE + path error + rest; equilibrium calibration of "
+        f"last-layer bias; checkpoints evaluated at step 0, every {args.eval_every} steps, and the "
+        "final step"
+    )
+    selection = (
+        f"{metrics['selection_rule']}; evaluated at step 0, every {args.eval_every} fine-tuning "
+        f"steps, and the final step"
+    )
     info = dict(
         seed=args.seed,
-        dev_path_rad=dev,
+        split=SPLIT_DESCRIPTION,
+        label=LABEL_DESCRIPTION,
+        recipe=recipe,
+        selection_rule=metrics["selection_rule"],
+        selection=selection,
+        dev_path_rad=metrics["dev_path_rad"],
         rest_drift_rad_s=drift,
+        selection_step=metrics["selection_step"],
         dataset_sha256=_digest_file(dataset_manifest) if dataset_manifest.is_file() else None,
         split_manifest_sha256=_digest_file(args.prepared / "split_manifest.json"),
         prepared=str(args.prepared.resolve()),

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,11 +19,19 @@ from training.train_slew import (
     FIT_STRIDE,
     HU,
     HV,
+    LABEL_DESCRIPTION,
     MIN_EVAL_ROWS,
+    MODEL_VERSION,
+    REST_LIMIT,
+    SELECTION_RULE,
+    SPLIT_DESCRIPTION,
     WARM,
     Slew,
     SlewSegment,
     load,
+    main,
+    save,
+    selection_key,
     train,
     window_counts,
     window_summary,
@@ -45,9 +54,19 @@ def _segment(recording, chunk, rows, *, split, seed=0):
 
 
 def _train_args(**overrides):
-    values = dict(hidden=[4], seed=0, epochs=1, steps=2, device="cpu")
+    values = dict(hidden=[4], seed=0, epochs=1, steps=2, eval_every=100, device="cpu")
     values.update(overrides)
     return SimpleNamespace(**values)
+
+
+def _evaluation_logs(text):
+    logs = []
+    for line in text.splitlines():
+        if line.startswith("{"):
+            entry = json.loads(line)
+            if "selected" in entry:
+                logs.append(entry)
+    return logs
 
 
 def _make_chunk(n=300, *, active=True):
@@ -373,9 +392,12 @@ def test_train_uses_provided_dev_split_for_selection(monkeypatch):
         return 0.25
 
     monkeypatch.setattr("training.train_slew.path_error", fake_path_error)
-    _, score, summary = train([train_segment], [dev_segment], _train_args(seed=5))
-    assert score == 0.25
-    assert len(seen) == 1
+    _, metrics, summary = train([train_segment], [dev_segment], _train_args(seed=5))
+    assert metrics["dev_path_rad"] == 0.25
+    assert np.isfinite(metrics["rest_drift_rad_s"])
+    assert metrics["selection_step"] in (0, 2)
+    assert metrics["selection_rule"] == SELECTION_RULE
+    assert len(seen) == 2
     expected = windows([dev_segment], EVAL_LENGTH, EVAL_STRIDE, "cpu")
     for got, want in zip(seen[0], expected):
         torch.testing.assert_close(got, want)
@@ -396,11 +418,228 @@ def test_train_uses_provided_dev_split_for_selection(monkeypatch):
 def test_tiny_train_run_is_deterministic():
     train_segment = _segment("r_train", "train_a", 220, split="train", seed=3)
     dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=4)
-    first, first_score, first_summary = train([train_segment], [dev_segment], _train_args(seed=7))
-    second, second_score, second_summary = train([train_segment], [dev_segment], _train_args(seed=7))
-    assert np.isfinite(first_score) and first_score == second_score
+    first, first_metrics, first_summary = train([train_segment], [dev_segment], _train_args(seed=7))
+    second, second_metrics, second_summary = train([train_segment], [dev_segment], _train_args(seed=7))
+    assert np.isfinite(first_metrics["dev_path_rad"])
+    assert first_metrics == second_metrics
     assert first_summary == second_summary
     first_state, second_state = first.net.state_dict(), second.net.state_dict()
     assert first_state.keys() == second_state.keys()
     for key in first_state:
         torch.testing.assert_close(first_state[key], second_state[key], rtol=0, atol=0)
+
+
+def test_selection_key_orders_rest_limit_then_path_error_then_rest_drift():
+    assert selection_key(0.0, 0.3) == (0.0, 0.3, 0.0)
+    assert selection_key(REST_LIMIT, 0.3) == (0.0, 0.3, REST_LIMIT)
+    over = REST_LIMIT + 0.2
+    assert selection_key(over, 0.3) == (1.0, 0.3, over)
+    assert selection_key(REST_LIMIT, 0.5) < selection_key(over, 0.01)
+    assert selection_key(0.0009, 0.01) < selection_key(0.0001, 0.02)
+    assert selection_key(0.0001, 0.02) < selection_key(0.0002, 0.02)
+    assert selection_key(REST_LIMIT + 0.01, 0.02) < selection_key(REST_LIMIT + 0.02, 0.02)
+
+
+@pytest.mark.parametrize(
+    "steps,eval_every,expected_steps",
+    [
+        (0, 100, [0]),
+        (1, 100, [0, 1]),
+        (5, 2, [0, 2, 4, 5]),
+    ],
+)
+def test_train_evaluates_step_zero_every_eval_every_and_final(
+    monkeypatch, capsys, steps, eval_every, expected_steps
+):
+    train_segment = _segment("r_train", "train_a", 220, split="train", seed=3)
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=4)
+    calls = []
+
+    def fake_path_error(model, wins):
+        calls.append(wins)
+        return 0.1
+
+    monkeypatch.setattr("training.train_slew.path_error", fake_path_error)
+    monkeypatch.setattr("training.train_slew.Slew.rest_drift", lambda self: 0.0)
+    model, metrics, _ = train(
+        [train_segment], [dev_segment], _train_args(seed=7, steps=steps, eval_every=eval_every)
+    )
+    logs = _evaluation_logs(capsys.readouterr().out)
+    assert [entry["step"] for entry in logs] == expected_steps
+    assert len(calls) == len(expected_steps)
+    for entry in logs:
+        assert set(entry) == {"step", "dev_path_rad", "rest_drift_rad_s", "selected"}
+        assert entry["dev_path_rad"] == 0.1
+        assert entry["rest_drift_rad_s"] == 0.0
+    assert logs[0]["selected"] is True
+    assert all(not entry["selected"] for entry in logs[1:])
+    assert metrics == {
+        "dev_path_rad": 0.1,
+        "rest_drift_rad_s": 0.0,
+        "selection_step": 0,
+        "selection_rule": SELECTION_RULE,
+    }
+    assert all(torch.isfinite(p).all() for p in model.net.parameters())
+
+
+def test_train_selection_prefers_rest_within_limit_over_lower_dev_path_error(monkeypatch, capsys):
+    train_segment = _segment("r_train", "train_a", 220, split="train", seed=1)
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=2)
+    path_values = iter([0.01, 0.05])
+    drift_values = iter([REST_LIMIT * 100, 0.0])
+    monkeypatch.setattr("training.train_slew.path_error", lambda model, wins: next(path_values))
+    monkeypatch.setattr("training.train_slew.Slew.rest_drift", lambda self: next(drift_values))
+    _, metrics, _ = train([train_segment], [dev_segment], _train_args(seed=5, steps=1, eval_every=100))
+    logs = _evaluation_logs(capsys.readouterr().out)
+    assert [entry["step"] for entry in logs] == [0, 1]
+    assert [entry["selected"] for entry in logs] == [True, True]
+    assert metrics["selection_step"] == 1
+    assert metrics["dev_path_rad"] == 0.05
+    assert metrics["rest_drift_rad_s"] == 0.0
+    assert metrics["selection_rule"] == SELECTION_RULE
+
+
+@pytest.mark.parametrize("eval_every", [0, -1])
+def test_train_rejects_non_positive_eval_every(eval_every):
+    train_segment = _segment("r_train", "train_a", 220, split="train", seed=1)
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=2)
+    with pytest.raises(ValueError, match="eval_every"):
+        train([train_segment], [dev_segment], _train_args(eval_every=eval_every))
+
+
+def test_main_rejects_non_positive_eval_every(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["train_slew", "--eval_every", "0"])
+    with pytest.raises(SystemExit):
+        main()
+
+
+def test_save_writes_slew_v2_metadata_and_all_model_files(tmp_path):
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(8, HV + HU)).astype(np.float32)
+    y = rng.normal(size=(8, 1)).astype(np.float32)
+    model = Slew([4], x, y, "cpu")
+    info = {
+        "seed": 3,
+        "split": SPLIT_DESCRIPTION,
+        "label": LABEL_DESCRIPTION,
+        "selection_rule": SELECTION_RULE,
+        "selection": f"{SELECTION_RULE}; evaluated at step 0",
+        "dev_path_rad": 0.02,
+        "rest_drift_rad_s": 0.0,
+        "selection_step": 0,
+    }
+    out = tmp_path / "model"
+    save(model, out, info)
+    assert {path.name for path in out.iterdir()} == {
+        "model_meta.json",
+        "mlp_state_dict.pt",
+        "release_manifest.json",
+        "x_mean.npy",
+        "x_std.npy",
+        "y_mean.npy",
+        "y_std.npy",
+    }
+    meta = json.loads((out / "model_meta.json").read_text())
+    assert MODEL_VERSION == "Slew-V2"
+    assert meta["version"] == MODEL_VERSION
+    assert meta["units"] == {
+        "timestamp_raw": "s",
+        "joint_position": "rad",
+        "joint_velocity": "rad/s",
+        "command": "normalized_-1_to_1",
+    }
+    for key in (
+        "dt",
+        "target_mode",
+        "hist_q",
+        "hist_qdot",
+        "hist_u",
+        "qdot_stride",
+        "u_stride",
+        "hist_q_sec",
+        "hist_qdot_sec",
+        "hist_u_sec",
+        "include_q",
+        "time_col",
+        "u_cols",
+        "q_cols",
+        "qdot_cols",
+        "model",
+        "heading_invariant",
+        "simulation_joint_names",
+    ):
+        assert key in meta
+    assert meta["model"]["hidden"] == [4]
+    assert meta["model"]["in_dim"] == HV + HU
+    assert meta["training"] == info
+    assert "heightmap" not in json.dumps(meta).lower()
+
+
+@pytest.mark.parametrize(
+    "drift,warns",
+    [(REST_LIMIT * 2, True), (REST_LIMIT, False)],
+)
+def test_main_warns_when_selected_rest_drift_exceeds_limit(monkeypatch, tmp_path, capsys, drift, warns):
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    (dataset / "dataset.json").write_text(json.dumps({"format": "test"}))
+    (prepared / "split_manifest.json").write_text(json.dumps({"dataset": str(dataset)}))
+    train_segment = _segment("r_train", "train_a", 300, split="train")
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev")
+    segments = {"train": [train_segment], "dev": [dev_segment], "test": []}
+    metrics = {
+        "dev_path_rad": 0.02,
+        "rest_drift_rad_s": drift,
+        "selection_step": 0,
+        "selection_rule": SELECTION_RULE,
+    }
+    summary = {
+        "horizon": {
+            "length": EVAL_LENGTH,
+            "stride": EVAL_STRIDE,
+            "warm": WARM,
+            "min_rows": MIN_EVAL_ROWS,
+        },
+        "train": window_summary([train_segment], EVAL_LENGTH, EVAL_STRIDE),
+        "train_finetune": window_summary([train_segment], FIT_LENGTH, FIT_STRIDE),
+        "dev": window_summary([dev_segment], EVAL_LENGTH, EVAL_STRIDE),
+    }
+    sentinel_model = object()
+    captured = {}
+
+    def fake_load(prepared_path, dataset_path=None):
+        return segments
+
+    def fake_train(train_segs, dev_segs, args):
+        return sentinel_model, metrics, summary
+
+    def fake_save(model, out, info):
+        captured.update(model=model, out=out, info=info)
+
+    monkeypatch.setattr("training.train_slew.load", fake_load)
+    monkeypatch.setattr("training.train_slew.train", fake_train)
+    monkeypatch.setattr("training.train_slew.save", fake_save)
+    out_dir = tmp_path / "run"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_slew", "--prepared", str(prepared), "--out", str(out_dir), "--steps", "0"],
+    )
+    main()
+    text = capsys.readouterr().out
+    if warns:
+        assert f"Warning: drifts {drift:.4f} rad/s at rest" in text
+    else:
+        assert "Warning:" not in text
+    info = captured["info"]
+    assert captured["model"] is sentinel_model
+    assert captured["out"] == out_dir / "model"
+    assert info["dev_path_rad"] == 0.02
+    assert info["rest_drift_rad_s"] == drift
+    assert info["selection_step"] == 0
+    assert info["selection_rule"] == SELECTION_RULE
+    assert info["split"] == SPLIT_DESCRIPTION
+    assert "prepared" in info["split"] and "group" in info["split"]
+    assert "heightmap" not in json.dumps(info).lower()
