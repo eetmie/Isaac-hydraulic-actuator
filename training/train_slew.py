@@ -34,6 +34,7 @@ import numpy as np
 import torch
 
 from actuators.hydraulic_actuator import MLP
+from training.common import seed_everything
 
 ROOT = Path(__file__).resolve().parents[1]
 HV, HU, STRIDE = 11, 21, 3  # gyro taps, command taps, command stride
@@ -423,7 +424,10 @@ def train(train_segments, dev_segments, args):
     eval_every = int(args.eval_every)
     if eval_every <= 0:
         raise ValueError("eval_every must be a positive integer")
-    torch.manual_seed(args.seed)
+    seed_everything(args.seed)
+    weight_decay = getattr(args, "weight_decay", 0.0)
+    grad_clip = getattr(args, "grad_clip", 0.0)
+    rest_weight = getattr(args, "rest_weight", 1.0)
     pairs = list(_segment_arrays(train_segments))
     k = [np.arange(len(v) - 1) for v, _ in pairs]
     x = np.concatenate([features(v, u, i) for (v, u), i in zip(pairs, k)])
@@ -433,14 +437,16 @@ def train(train_segments, dev_segments, args):
     rest = torch.zeros(1, HV + HU, device=args.device)
 
     # 1) One-step regression, with zero change at rest as an extra target.
-    opt = torch.optim.Adam(model.net.parameters(), 1e-3)
+    opt = torch.optim.AdamW(model.net.parameters(), lr=1e-3, weight_decay=weight_decay)
     for _ in range(args.epochs):
         for idx in torch.randperm(len(X), device=args.device).split(1024):
-            loss = (((model.delta(X[idx]) - Y[idx]) / model.ys) ** 2).mean() + (
+            loss = (((model.delta(X[idx]) - Y[idx]) / model.ys) ** 2).mean() + rest_weight * (
                 (model.delta(rest) / model.ys) ** 2
             ).mean()
             opt.zero_grad()
             loss.backward()
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.net.parameters(), grad_clip)
             opt.step()
 
     # 2) Free-run fine-tuning over 1 s; keep the best calibrated checkpoint on 10 s dev rollouts.
@@ -450,14 +456,16 @@ def train(train_segments, dev_segments, args):
     score, drift, best_key, _ = _evaluate_checkpoint(model, dev, 0, best_key)
     best_state = _clone_state(model)
     best_metrics = {"dev_path_rad": score, "rest_drift_rad_s": drift, "selection_step": 0}
-    opt = torch.optim.Adam(model.net.parameters(), 1e-4)
+    opt = torch.optim.AdamW(model.net.parameters(), lr=1e-4, weight_decay=weight_decay)
     for step in range(1, args.steps + 1):
         idx = torch.randint(len(H), (256,), device=args.device)
         err = model.rollout(H[idx], U[idx], FIT_LENGTH) - T[idx]
         loss = (err**2).mean() / model.ys.squeeze() ** 2 + (torch.cumsum(err, 1) * 0.01).abs().mean()
-        loss = loss + ((model.delta(rest) / model.ys) ** 2).mean()
+        loss = loss + rest_weight * ((model.delta(rest) / model.ys) ** 2).mean()
         opt.zero_grad()
         loss.backward()
+        if grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.net.parameters(), grad_clip)
         opt.step()
         if step % eval_every == 0 or step == args.steps:
             score, drift, key, selected = _evaluate_checkpoint(model, dev, step, best_key)
@@ -541,7 +549,7 @@ def _positive_int(value):
     return number
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--prepared", type=Path, default=ROOT / "runs/booms")
     p.add_argument("--dataset", type=Path, default=None, help="Override IMU dataset root from the manifest")
@@ -550,6 +558,9 @@ def main():
     p.add_argument("--seed", type=int, default=3)
     p.add_argument("--epochs", type=int, default=60, help="one-step regression epochs")
     p.add_argument("--steps", type=int, default=2000, help="free-run fine-tuning steps")
+    p.add_argument("--weight_decay", type=float, default=0.0)
+    p.add_argument("--grad_clip", type=float, default=0.0)
+    p.add_argument("--rest_weight", type=float, default=1.0)
     p.add_argument(
         "--eval_every",
         type=_positive_int,
@@ -557,6 +568,11 @@ def main():
         help="checkpoint evaluation interval during free-run fine-tuning (step 0 and final always scored)",
     )
     p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    return p
+
+
+def main():
+    p = build_parser()
     args = p.parse_args()
     segments_by_split = load(args.prepared, args.dataset)
     for split in SPLITS:

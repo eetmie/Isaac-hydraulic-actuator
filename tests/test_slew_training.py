@@ -28,6 +28,7 @@ from training.train_slew import (
     WARM,
     Slew,
     SlewSegment,
+    build_parser,
     features,
     load,
     main,
@@ -65,7 +66,17 @@ def _segment(recording, chunk, rows, *, split, seed=0):
 
 
 def _train_args(**overrides):
-    values = dict(hidden=[4], seed=0, epochs=1, steps=2, eval_every=100, device="cpu")
+    values = dict(
+        hidden=[4],
+        seed=0,
+        epochs=1,
+        steps=2,
+        eval_every=100,
+        device="cpu",
+        weight_decay=0.0,
+        grad_clip=0.0,
+        rest_weight=1.0,
+    )
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -696,3 +707,48 @@ def test_main_warns_when_selected_rest_drift_exceeds_limit(monkeypatch, tmp_path
     assert info["split"] == SPLIT_DESCRIPTION
     assert "prepared" in info["split"] and "group" in info["split"]
     assert "heightmap" not in json.dumps(info).lower()
+
+
+def test_parser_defaults_preserve_historical_slew_training_settings():
+    args = build_parser().parse_args([])
+    assert args.seed == 3
+    assert args.epochs == 60
+    assert args.steps == 2000
+    assert args.weight_decay == 0.0
+    assert args.grad_clip == 0.0
+    assert args.rest_weight == 1.0
+    assert args.eval_every == 100
+
+    overridden = build_parser().parse_args(
+        ["--weight_decay", "0.01", "--grad_clip", "1.5", "--rest_weight", "0.25"]
+    )
+    assert overridden.weight_decay == 0.01
+    assert overridden.grad_clip == 1.5
+    assert overridden.rest_weight == 0.25
+
+
+def test_train_accepts_optimizer_and_rest_knobs():
+    train_segment = _segment("r_train", "train_a", 220, split="train", seed=3)
+    dev_segment = _segment("r_dev", "dev_a", MIN_EVAL_ROWS, split="dev", seed=4)
+    baseline, baseline_metrics, _ = train(
+        [train_segment], [dev_segment], _train_args(seed=7, epochs=1, steps=1)
+    )
+    tuned, tuned_metrics, _ = train(
+        [train_segment],
+        [dev_segment],
+        _train_args(
+            seed=7,
+            epochs=1,
+            steps=1,
+            weight_decay=0.05,
+            grad_clip=0.5,
+            rest_weight=0.0,
+        ),
+    )
+    assert np.isfinite(tuned_metrics["dev_path_rad"])
+    assert np.isfinite(baseline_metrics["dev_path_rad"])
+    assert all(torch.isfinite(p).all() for p in tuned.net.parameters())
+    assert any(
+        not torch.equal(a, b)
+        for a, b in zip(baseline.net.state_dict().values(), tuned.net.state_dict().values())
+    )

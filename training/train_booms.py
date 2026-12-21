@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from actuators.hydraulic_actuator import HydraulicActuatorNet
+from training.common import seed_everything
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = ROOT / "models/model_booms"
@@ -349,6 +350,7 @@ def init_scratch(p, chunks, args):
     The historical baseline weights and normalisers were fitted to smoothed labels; a scratch model sees only the
     prepared targets. One-step teacher-forced regression gives the rollout phase a usable start.
     """
+    seed_everything(args.seed)
     device = args.device
     for module in p.net.modules():
         if isinstance(module, torch.nn.Linear):
@@ -377,7 +379,9 @@ def init_scratch(p, chunks, args):
     src = p.src
     src._x_mean, src._x_std = x.mean(0), x.std(0).clamp_min(1e-4)
     src._y_mean, src._y_std = y.mean(0), y.std(0).clamp_min(1e-5)
-    opt = torch.optim.AdamW(p.net.parameters(), lr=args.pretrain_lr, weight_decay=1e-5)
+    pretrain_weight_decay = getattr(args, "pretrain_weight_decay", 1e-5)
+    pretrain_grad_clip = getattr(args, "pretrain_grad_clip", 0.0)
+    opt = torch.optim.AdamW(p.net.parameters(), lr=args.pretrain_lr, weight_decay=pretrain_weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, args.pretrain_steps, eta_min=args.pretrain_lr * 0.01
     )
@@ -389,10 +393,33 @@ def init_scratch(p, chunks, args):
         )
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        _clip_gradients(p.net.parameters(), pretrain_grad_clip)
         opt.step()
         schedule.step()
         if step % 1000 == 0:
             print(json.dumps({"label": "pretrain", "step": step, "loss": loss.item()}), flush=True)
+
+
+def _clip_gradients(parameters, grad_clip):
+    """Clip gradients by global norm only when a positive threshold is configured."""
+    if grad_clip > 0:
+        torch.nn.utils.clip_grad_norm_(parameters, grad_clip)
+
+
+def make_main_optimizer(net, args):
+    """Build the main-phase AdamW optimizer and optional cosine schedule."""
+    weight_decay = getattr(args, "weight_decay", 0.0)
+    lr_schedule = getattr(args, "lr_schedule", "fixed")
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=weight_decay)
+    schedule = None
+    if lr_schedule == "cosine" and args.steps > 0:
+        schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps, eta_min=args.lr * 0.01)
+    return opt, schedule
+
+
+def rest_loss(rv, scale, rest_weight):
+    """Weighted zero-velocity penalty for the measured motion loss."""
+    return rest_weight * (rv / scale).square().mean()
 
 
 def save_candidate(predictor, original, out, step, label, metrics, sensor_contract, provenance=None):
@@ -485,7 +512,7 @@ def train(args):
     selection["split_manifest_sha256"] = provenance["split_manifest_sha256"]
     selection["budget"] = {k: str(v) if isinstance(v, Path) else v for k, v in selection["budget"].items()}
     label = "actuator"
-    torch.manual_seed(args.seed)
+    seed_everything(args.seed)
     p = Predictor(args.model, args.device)
     p.net.train().requires_grad_(True)
     if args.scratch:
@@ -502,7 +529,9 @@ def train(args):
         offset += len(c["q"])
     legal = torch.tensor(legal, device=args.device)
     scale = target_v.std(0).clamp_min(0.003)
-    opt = torch.optim.AdamW(p.net.parameters(), lr=args.lr, weight_decay=0.0)
+    opt, schedule = make_main_optimizer(p.net, args)
+    grad_clip = getattr(args, "grad_clip", 2.0)
+    rest_weight = getattr(args, "rest_weight", 0.2)
     taps_v, taps_u = torch.arange(41, device=args.device), torch.arange(61, device=args.device)
     best_score, history = float("inf"), []
     out = args.out / "model"
@@ -521,11 +550,13 @@ def train(args):
             vh = torch.cat((vn[:, None], vh[:, :-1]), 1)
         # Penalize drift at rest alongside the measured motion loss.
         rv = p.next_velocity(q[ids], torch.zeros_like(vh), torch.zeros(args.batch, 61, 3, device=args.device))
-        loss = loss / args.horizon + 0.2 * (rv / scale).square().mean()
+        loss = loss / args.horizon + rest_loss(rv, scale, rest_weight)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(p.net.parameters(), 2.0)
+        _clip_gradients(p.net.parameters(), grad_clip)
         opt.step()
+        if schedule is not None:
+            schedule.step()
         if not torch.isfinite(loss):
             raise FloatingPointError(f"{label} training diverged at {step}")
         budget_expired = (
@@ -612,7 +643,7 @@ def train(args):
     )
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("train", "evaluate"))
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -627,6 +658,10 @@ def main():
     parser.add_argument("--horizon", type=int, default=100)
     parser.add_argument("--batch", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--weight_decay", type=float, default=0.0)
+    parser.add_argument("--grad_clip", type=float, default=2.0)
+    parser.add_argument("--lr_schedule", choices=("fixed", "cosine"), default="fixed")
+    parser.add_argument("--rest_weight", type=float, default=0.2)
     parser.add_argument("--eval_every", type=int, default=100)
     parser.add_argument("--cases", type=int, default=24)
     parser.add_argument(
@@ -643,6 +678,13 @@ def main():
         help="Allow candidate acceptance on dev when no independent test split is available",
     )
     parser.add_argument("--pretrain_lr", type=float, default=1e-3)
+    parser.add_argument("--pretrain_weight_decay", type=float, default=1e-5)
+    parser.add_argument("--pretrain_grad_clip", type=float, default=0.0)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.max_seconds is not None and args.max_seconds <= 0:
         parser.error("--max_seconds must be positive")

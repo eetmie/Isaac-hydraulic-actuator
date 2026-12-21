@@ -1,9 +1,13 @@
 """Fast tests for booms evaluation stratification, pitch metrics and acceptance rules."""
 
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 import torch
 
 import training.train_booms as train_booms
+from actuators.hydraulic_actuator import MLP
 from training.train_booms import (
     independent_test_available,
     passes_acceptance_guard,
@@ -193,3 +197,103 @@ def test_resolve_acceptance_requires_test_unless_dev_override_enabled():
         allow_dev_only_acceptance=True,
     )
     assert pitch_rejected["candidate_accepted"] is False
+
+
+def test_parser_defaults_preserve_historical_training_settings():
+    args = train_booms.build_parser().parse_args(["train"])
+    assert args.lr == 1e-5
+    assert args.weight_decay == 0.0
+    assert args.grad_clip == 2.0
+    assert args.lr_schedule == "fixed"
+    assert args.rest_weight == 0.2
+    assert args.pretrain_lr == 1e-3
+    assert args.pretrain_steps == 8000
+    assert args.pretrain_weight_decay == 1e-5
+    assert args.pretrain_grad_clip == 0.0
+    assert args.seed == 731
+
+    overridden = train_booms.build_parser().parse_args(
+        [
+            "train",
+            "--weight_decay",
+            "0.01",
+            "--grad_clip",
+            "0",
+            "--lr_schedule",
+            "cosine",
+            "--rest_weight",
+            "0.0",
+            "--pretrain_weight_decay",
+            "0.0",
+            "--pretrain_grad_clip",
+            "1.5",
+        ]
+    )
+    assert overridden.weight_decay == 0.01
+    assert overridden.grad_clip == 0.0
+    assert overridden.lr_schedule == "cosine"
+    assert overridden.rest_weight == 0.0
+    assert overridden.pretrain_weight_decay == 0.0
+    assert overridden.pretrain_grad_clip == 1.5
+
+
+def test_main_optimizer_and_cosine_schedule_respect_flags():
+    net = torch.nn.Linear(2, 1)
+    args = SimpleNamespace(lr=1e-3, weight_decay=0.1, lr_schedule="fixed", steps=4)
+    opt, schedule = train_booms.make_main_optimizer(net, args)
+    assert isinstance(opt, torch.optim.AdamW)
+    assert opt.param_groups[0]["weight_decay"] == 0.1
+    assert schedule is None
+
+    args.lr_schedule = "cosine"
+    opt, schedule = train_booms.make_main_optimizer(net, args)
+    assert schedule is not None
+    for _ in range(4):
+        opt.step()
+        schedule.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(1e-5, rel=1e-6)
+
+
+def test_rest_loss_scales_with_weight_and_gradient_clip_is_optional():
+    rv = torch.tensor([1.0])
+    scale = torch.tensor([2.0])
+    assert train_booms.rest_loss(rv, scale, 0.2).item() == pytest.approx(0.05)
+    assert train_booms.rest_loss(rv, scale, 0.0).item() == 0.0
+
+    net = torch.nn.Linear(1, 1)
+    net.weight.grad = torch.tensor([[10.0]])
+    net.bias.grad = torch.tensor([0.0])
+    train_booms._clip_gradients(net.parameters(), 0.0)
+    assert net.weight.grad.item() == 10.0
+    train_booms._clip_gradients(net.parameters(), 1.0)
+    assert net.weight.grad.norm().item() <= 1.0 + 1e-6
+
+
+@pytest.mark.parametrize(
+    "pretrain_kwargs",
+    [{}, {"pretrain_weight_decay": 0.05, "pretrain_grad_clip": 0.5}],
+)
+def test_init_scratch_accepts_pretrain_optimizer_knobs(pretrain_kwargs):
+    rng = np.random.default_rng(4)
+    chunks = [
+        {
+            "q": rng.normal(0, 0.1, (8, 4)).astype(np.float32),
+            "target_v": rng.normal(0, 0.2, (8, 4)).astype(np.float32),
+            "u": rng.uniform(-0.5, 0.5, (8, 3)).astype(np.float32),
+        }
+        for _ in range(2)
+    ]
+    p = SimpleNamespace(net=MLP(231, 4, [4], "relu"), src=SimpleNamespace())
+    args = SimpleNamespace(
+        seed=7,
+        device="cpu",
+        pretrain_lr=1e-3,
+        pretrain_steps=2,
+        **pretrain_kwargs,
+    )
+    train_booms.init_scratch(p, chunks, args)
+    assert p.src._x_mean.shape == (231,)
+    assert p.src._x_std.shape == (231,)
+    assert p.src._y_mean.shape == (4,)
+    assert p.src._y_std.shape == (4,)
+    assert all(torch.isfinite(value).all() for value in p.net.state_dict().values())
