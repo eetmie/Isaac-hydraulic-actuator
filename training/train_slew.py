@@ -42,6 +42,7 @@ FIT_LENGTH, FIT_STRIDE = 100, 7  # 1 s free-run windows for fine-tuning
 REST_LIMIT = 1e-3  # rad/s after 10 s at zero command from rest
 SPLITS = ("train", "dev", "test")
 MODEL_VERSION = "Slew-V2"
+MODEL_FILES = ("model_meta.json", "mlp_state_dict.pt", "x_mean.npy", "x_std.npy", "y_mean.npy", "y_std.npy")
 SPLIT_DESCRIPTION = (
     "prepared recording/collection-group split from split_manifest.json (disjoint train/dev/test "
     "groups; no per-chunk temporal tail holdout); dev split drives checkpoint selection"
@@ -436,7 +437,14 @@ def train(train_segments, dev_segments, args):
 
 def save(model, out: Path, info: dict):
     """Write the six Slew-V2 model files and metadata JSON with training/selection provenance."""
-    out.mkdir(parents=True, exist_ok=True)
+    out = Path(out)
+    if out.exists():
+        if not out.is_dir():
+            raise FileExistsError(f"Output path exists and is not a directory: {out}")
+        if any(out.iterdir()):
+            raise FileExistsError(f"Refusing to reuse non-empty output directory: {out}")
+    else:
+        out.mkdir(parents=True)
     torch.save({k: v.cpu() for k, v in model.net.state_dict().items()}, out / "mlp_state_dict.pt")
     for name, a in (("x_mean", model.xm), ("x_std", model.xs), ("y_mean", model.ym), ("y_std", model.ys)):
         np.save(out / f"{name}.npy", a.cpu().numpy())
@@ -475,8 +483,12 @@ def save(model, out: Path, info: dict):
         "training": info,
     }
     (out / "model_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-    files = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(out.iterdir())}
-    (out / "release_manifest.json").write_text(json.dumps({"files": files}, indent=2) + "\n")
+    manifest = {
+        "source": "training/train_slew.py",
+        "test_seen_at_release": False,
+        "files": {name: _digest_file(out / name) for name in sorted(MODEL_FILES)},
+    }
+    (out / "release_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 def _positive_int(value):

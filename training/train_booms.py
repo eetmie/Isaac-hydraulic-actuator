@@ -25,6 +25,27 @@ DEFAULT_OUT = ROOT / "runs/booms"
 MODEL_FILES = ("model_meta.json", "mlp_state_dict.pt", "x_mean.npy", "x_std.npy", "y_mean.npy", "y_std.npy")
 
 
+def portable_path(path):
+    """Store paths inside this repository relative to its root, otherwise as strings."""
+    path = Path(path)
+    if not path.is_absolute():
+        path = ROOT / path
+    path = path.resolve()
+    return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
+
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Path):
+        return portable_path(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 def digest(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -183,18 +204,38 @@ def init_scratch(p, chunks, args):
             print(json.dumps({"label": "pretrain", "step": step, "loss": loss.item()}), flush=True)
 
 
-def save_candidate(predictor, original, out, step, label, metrics, sensor_contract):
+def save_candidate(predictor, original, out, step, label, metrics, sensor_contract, provenance=None):
     out.mkdir(parents=True, exist_ok=True)
     src = predictor.src
+    provenance = _json_safe(provenance or {})
+    baseline = provenance.get("baseline") or portable_path(original)
+    baseline_fingerprint = provenance.get("baseline_fingerprint")
+    baseline_dir = Path(baseline)
+    if not baseline_dir.is_absolute():
+        baseline_dir = ROOT / baseline_dir
+    if baseline_fingerprint is None and all((baseline_dir / name).is_file() for name in MODEL_FILES):
+        baseline_fingerprint = model_fingerprint(baseline_dir)
+    provenance.update(
+        {
+            "dataset_manifest_sha256": provenance.get("dataset_manifest_sha256"),
+            "split_manifest_sha256": provenance.get("split_manifest_sha256"),
+            "seed": provenance.get("seed"),
+            "baseline": portable_path(baseline),
+            "baseline_fingerprint": baseline_fingerprint,
+            "step": step,
+            "label": label,
+        }
+    )
     meta = json.loads((original / "model_meta.json").read_text())
     meta["version"] = "actuator"
     meta["training"] = {
-        "parent": str(original),
+        **provenance,
+        "parent": portable_path(original),
         "input_velocity": "gyro",
         "target_velocity": "gyro",
-        "sensor_contract": sensor_contract,
+        "sensor_contract": _json_safe(sensor_contract),
         "step": step,
-        "development": metrics,
+        "development": _json_safe(metrics),
         "test_seen": False,
         "note": "Canonical raw-gyro training; parent's compiled bound is not guaranteed",
     }
@@ -209,25 +250,41 @@ def save_candidate(predictor, original, out, step, label, metrics, sensor_contra
         {k: v.detach().cpu() for k, v in predictor.net.state_dict().items()}, out / "mlp_state_dict.pt"
     )
     (out / "model_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    manifest = {
+        "source": "training/train_booms.py",
+        "test_seen": False,
+        **provenance,
+        "files": {name: digest(out / name) for name in MODEL_FILES},
+    }
+    (out / "release_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 def train(args):
     """Train a raw-gyro candidate and compare it to the frozen baseline."""
     budget_started = time.perf_counter()
     chunks, dev = load_chunks(args.out, "train"), load_chunks(args.out, "dev")
-    baseline = evaluate(args.model, dev, args.device, args.cases)
-    (args.out / "baseline_dev.json").write_text(json.dumps(baseline, indent=2) + "\n")
+    baseline_metrics = evaluate(args.model, dev, args.device, args.cases)
+    (args.out / "baseline_dev.json").write_text(json.dumps(baseline_metrics, indent=2) + "\n")
+    baseline_model = args.model.resolve()
+    baseline_fingerprint = model_fingerprint(baseline_model)
     selection = {
-        "baseline": str(args.model.resolve()),
-        "baseline_fingerprint": model_fingerprint(args.model),
-        "baseline_metrics": baseline,
+        "baseline": portable_path(baseline_model),
+        "baseline_fingerprint": baseline_fingerprint,
+        "baseline_metrics": baseline_metrics,
         "budget": vars(args).copy(),
         "candidates": {},
     }
     split_path = args.out / "split_manifest.json"
     split = json.loads(split_path.read_text())
-    selection["dataset_manifest_sha256"] = split["dataset_manifest_sha256"]
-    selection["split_manifest_sha256"] = digest(split_path)
+    provenance = {
+        "dataset_manifest_sha256": split["dataset_manifest_sha256"],
+        "split_manifest_sha256": digest(split_path),
+        "seed": args.seed,
+        "baseline": str(baseline_model),
+        "baseline_fingerprint": baseline_fingerprint,
+    }
+    selection["dataset_manifest_sha256"] = provenance["dataset_manifest_sha256"]
+    selection["split_manifest_sha256"] = provenance["split_manifest_sha256"]
     selection["budget"] = {k: str(v) if isinstance(v, Path) else v for k, v in selection["budget"].items()}
     label = "actuator"
     torch.manual_seed(args.seed)
@@ -277,7 +334,16 @@ def train(args):
         )
         if step % args.eval_every == 0 or step == args.steps or budget_expired:
             # Save a disposable *candidate artifact*, never overwrite the baseline.
-            save_candidate(p, args.model, out / "latest", step, label, {}, split["sensor_contract"])
+            save_candidate(
+                p,
+                args.model,
+                out / "latest",
+                step,
+                label,
+                {},
+                split["sensor_contract"],
+                provenance=provenance,
+            )
             metrics = evaluate(out / "latest", dev, args.device, args.cases)
             score = metrics.get("path10_deg", 1e12) + metrics.get("rest10_deg", 1e12)
             row = {
@@ -289,7 +355,16 @@ def train(args):
             history.append(row)
             if metrics["finite"] and score < best_score:
                 best_score = score
-                save_candidate(p, args.model, out, step, label, metrics, split["sensor_contract"])
+                save_candidate(
+                    p,
+                    args.model,
+                    out,
+                    step,
+                    label,
+                    metrics,
+                    split["sensor_contract"],
+                    provenance=provenance,
+                )
             (out / "history.json").write_text(json.dumps(history, indent=2) + "\n")
             print(json.dumps({"label": label, **row}), flush=True)
             p.net.train()
@@ -303,10 +378,10 @@ def train(args):
     selection["candidates"][label] = json.loads((out / "model_meta.json").read_text())["training"]
     candidate = selection["candidates"][label]["development"]
     # Floors avoid rejecting numerical roundoff around the baseline's exact neutral bound.
-    accepted = candidate["finite"] and candidate["path10_deg"] < baseline["path10_deg"]
+    accepted = candidate["finite"] and candidate["path10_deg"] < baseline_metrics["path10_deg"]
     for metric, floor in (("rest10_deg", 0.1), ("stop_rate_rad_s", 0.005)):
-        accepted &= candidate[metric] <= max(floor, baseline[metric] * 1.1)
-    accepted &= candidate["30"]["endpoint_deg"] <= baseline["30"]["endpoint_deg"] * 1.1
+        accepted &= candidate[metric] <= max(floor, baseline_metrics[metric] * 1.1)
+    accepted &= candidate["30"]["endpoint_deg"] <= baseline_metrics["30"]["endpoint_deg"] * 1.1
     selection["selected"] = str(out.resolve() if accepted else args.model.resolve())
     selection["selected_fingerprint"] = model_fingerprint(Path(selection["selected"]))
     selection["candidate_accepted"] = bool(accepted)
@@ -355,8 +430,11 @@ def main():
     else:
         selection = json.loads((args.out / "selection.json").read_text())
         split = "test" if args.split == "test" else "dev"
+        baseline = Path(selection["baseline"])
+        if not baseline.is_absolute():
+            baseline = ROOT / baseline
         paths = {
-            "baseline": Path(selection["baseline"]),
+            "baseline": baseline,
             "candidate": args.out / "model",
         }
         paths = {name: path for name, path in paths.items() if name == "baseline" or path.exists()}
