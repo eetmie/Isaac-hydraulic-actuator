@@ -49,7 +49,7 @@ env:
   reference_share: 0.7
   rotation_s: 0.5
   rotation_weight: 0.5
-  seed: 44
+  seed: 42
   smooth_weight: 1.0
   step_cost: 0.05
   stop_prob: 0.1
