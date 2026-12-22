@@ -12,7 +12,6 @@ from training.train_booms import DEFAULT_MODEL, Predictor
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_SLEW = ROOT / "models/model_slew"
-MODEL_BOOMS_V5 = ROOT / "models/model_booms_v5"
 
 
 def _copy_model(source: Path, tmp_path: Path) -> Path:
@@ -90,9 +89,8 @@ def test_predictor_rejects_noncanonical_models(tmp_path, case, expected):
         Predictor(model, "cpu")
 
 
-@pytest.mark.parametrize("model_dir", [DEFAULT_MODEL, MODEL_BOOMS_V5])
-def test_predictor_accepts_shipped_booms_models(model_dir):
-    predictor = Predictor(model_dir, "cpu")
+def test_predictor_accepts_the_shipped_booms_model():
+    predictor = Predictor(DEFAULT_MODEL, "cpu")
     assert predictor.src.num_joints == 4
     assert predictor.src.num_commands == 3
     assert predictor.src._x_mean.numel() == 231

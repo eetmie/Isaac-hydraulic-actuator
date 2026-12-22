@@ -94,6 +94,7 @@ class HydraulicActuatorNet:
         with open(model_dir / "model_meta.json", encoding="utf-8") as f:
             meta = json.load(f)
 
+        self.meta: dict = meta
         self.dt: float = meta["dt"]
         self.hist_q: int = meta["hist_q"]
         self.qdot_stride: int = meta["qdot_stride"]

@@ -381,6 +381,7 @@ def init_scratch(p, chunks, args):
     src._y_mean, src._y_std = y.mean(0), y.std(0).clamp_min(1e-5)
     pretrain_weight_decay = getattr(args, "pretrain_weight_decay", 1e-5)
     pretrain_grad_clip = getattr(args, "pretrain_grad_clip", 0.0)
+    pose_noise = getattr(args, "pose_noise", 0.0)
     opt = torch.optim.AdamW(p.net.parameters(), lr=args.pretrain_lr, weight_decay=pretrain_weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, args.pretrain_steps, eta_min=args.pretrain_lr * 0.01
@@ -388,6 +389,7 @@ def init_scratch(p, chunks, args):
     p.net.train()
     for step in range(1, args.pretrain_steps + 1):
         x, y = batch(legal[torch.randint(len(legal), (2048,), device=device)])
+        x[:, :4] += pose_noise * torch.randn_like(x[:, :4])
         loss = torch.nn.functional.mse_loss(
             p.net((x - src._x_mean) / src._x_std), (y - src._y_mean) / src._y_std
         )
@@ -398,6 +400,23 @@ def init_scratch(p, chunks, args):
         schedule.step()
         if step % 1000 == 0:
             print(json.dumps({"label": "pretrain", "step": step, "loss": loss.item()}), flush=True)
+
+
+def covered_poses(chunks, count=8192, cell=0.15, seconds=10.0, seed=0):
+    """Recorded joint poses [count, 4] spread evenly over the part of the workspace the model has data for.
+
+    A cell of boom, arm and bucket angles [rad] counts once the arm moved in it for ``seconds``. Controllers train
+    only from and toward these poses: elsewhere the network extrapolates and can, for example, predict that an open
+    valve does not move the arm.
+    """
+    q = np.concatenate([c["q"][np.abs(c["target_v"][:, :3]).max(1) > 0.03] for c in chunks])
+    _, cells, rows = np.unique(
+        np.floor(q[:, :3] / cell).astype(int), axis=0, return_inverse=True, return_counts=True
+    )
+    cells = cells.ravel()
+    weight = np.where(rows >= 100 * seconds, 1.0 / rows, 0.0)[cells]
+    pick = np.random.default_rng(seed).choice(len(q), count, p=weight / weight.sum())
+    return q[pick].astype(np.float32)
 
 
 def _clip_gradients(parameters, grad_clip):
@@ -540,10 +559,11 @@ def train(args):
         ids = legal[torch.randint(len(legal), (args.batch,), device=args.device)]
         qc = q[ids]
         vh = _padded_histories(v, ids, starts, taps_v)
+        offset = getattr(args, "pose_noise", 0.0) * torch.randn_like(qc)
         loss = torch.zeros((), device=args.device)
         for k in range(args.horizon):
             uh = _padded_histories(u, ids + k, starts, taps_u)
-            vn = p.next_velocity(qc, vh, uh)
+            vn = p.next_velocity(qc + offset, vh, uh)
             qc = qc + 0.01 * vn
             loss = loss + torch.nn.functional.smooth_l1_loss(vn / scale, target_v[ids + k + 1] / scale)
             loss = loss + 2 * ((qc - target_q[ids + k + 1]) / (scale * 0.01 * args.horizon)).square().mean()
@@ -605,6 +625,10 @@ def train(args):
                 f"Time budget reached after {step} rollout steps; saved best and latest weights", flush=True
             )
             break
+    np.save(out / "poses.npy", covered_poses(chunks))
+    manifest = json.loads((out / "release_manifest.json").read_text())
+    manifest["files"]["poses.npy"] = digest(out / "poses.npy")
+    (out / "release_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     selection["candidates"][label] = json.loads((out / "model_meta.json").read_text())["training"]
     candidate_dev_metrics = selection["candidates"][label]["development"]
     candidate_test_metrics = evaluate(out, test_chunks, args.device, args.cases) if test_available else None
@@ -662,6 +686,12 @@ def build_parser():
     parser.add_argument("--grad_clip", type=float, default=2.0)
     parser.add_argument("--lr_schedule", choices=("fixed", "cosine"), default="fixed")
     parser.add_argument("--rest_weight", type=float, default=0.2)
+    parser.add_argument(
+        "--pose_noise",
+        type=float,
+        default=0.0,
+        help="Joint angle offset per training window [rad, std]; keeps the model from memorizing sparse poses",
+    )
     parser.add_argument("--eval_every", type=int, default=100)
     parser.add_argument("--cases", type=int, default=24)
     parser.add_argument(

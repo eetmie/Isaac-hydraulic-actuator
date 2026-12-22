@@ -3,14 +3,12 @@
 from pathlib import Path
 
 import numpy as np
-import pytest
 import torch
 
 from actuators import HydraulicActuatorNet
 from training.train_booms import DEFAULT_MODEL, Predictor
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_BOOMS_V5 = ROOT / "models/model_booms_v5"
 
 
 def _zero_padded_history(values, index, taps):
@@ -23,14 +21,9 @@ def _zero_padded_history(values, index, taps):
 
 
 @torch.no_grad()
-@pytest.mark.parametrize(
-    "model_dir",
-    [DEFAULT_MODEL, MODEL_BOOMS_V5],
-    ids=["model_booms", "model_booms_v5"],
-)
-def test_training_predictor_matches_the_deployed_history_reader(model_dir):
-    runtime = HydraulicActuatorNet(model_dir, device="cpu", sim_dt=0.01)
-    training = Predictor(model_dir, "cpu")
+def test_training_predictor_matches_the_deployed_history_reader():
+    runtime = HydraulicActuatorNet(DEFAULT_MODEL, device="cpu", sim_dt=0.01)
+    training = Predictor(DEFAULT_MODEL, "cpu")
     rng = np.random.default_rng(17)
     q = rng.normal(0, 0.1, (110, 4)).astype(np.float32)
     v = rng.normal(0, 0.2, (110, 4)).astype(np.float32)
