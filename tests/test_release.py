@@ -12,6 +12,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from actuators.hydraulic_actuator import ACTIVATIONS
+
 
 def test_neural_model_import_does_not_require_isaac():
     code = """
@@ -114,7 +116,7 @@ def test_release_model_metadata_schema_and_dimensions(name):
     hidden = model["hidden"]
     assert isinstance(hidden, list) and hidden
     assert all(isinstance(width, int) and width > 0 for width in hidden)
-    assert model["activation"] in {"relu", "tanh"}
+    assert model["activation"] in ACTIVATIONS
     assert isinstance(meta["version"], str) and meta["version"]
     assert isinstance(meta["simulation_joint_names"], list) and meta["simulation_joint_names"]
     assert len(meta["simulation_joint_names"]) == model["out_dim"]

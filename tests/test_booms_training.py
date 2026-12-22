@@ -175,6 +175,17 @@ def test_rest_loss_scales_with_weight_and_gradient_clip_is_optional():
     assert net.weight.grad.norm().item() <= 1.0 + 1e-6
 
 
+def test_network_size_can_change_and_is_saved_with_the_model(tmp_path):
+    p = train_booms.Predictor(train_booms.DEFAULT_MODEL, "cpu")
+    p.replace_network([8, 6], "tanh")
+    inputs = torch.zeros(2, 4), torch.zeros(2, 41, 4), torch.zeros(2, 61, 3)
+    expected = p.next_velocity(*inputs)
+    train_booms.save_model(p, tmp_path / "model", 1, {}, {}, {})
+    loaded = train_booms.Predictor(tmp_path / "model", "cpu")
+    assert loaded.src.meta["model"]["hidden"] == [8, 6]
+    torch.testing.assert_close(loaded.next_velocity(*inputs), expected)
+
+
 @pytest.mark.parametrize(
     "pretrain_kwargs",
     [{}, {"pretrain_weight_decay": 0.05, "pretrain_grad_clip": 0.5}],

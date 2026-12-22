@@ -26,6 +26,7 @@ from training.train_slew import MODEL_FILES as SLEW_MODEL_FILES
 
 def _fake_predictor():
     src = SimpleNamespace(
+        meta={"dt": 0.01, "training": "of the previous model"},
         _x_mean=torch.zeros(4),
         _x_std=torch.ones(4),
         _y_mean=torch.zeros(3),
@@ -65,7 +66,7 @@ def test_booms_save_model_writes_manifest_and_provenance(tmp_path):
         "start": "scratch",
     }
     out, metrics = tmp_path / "model", {"finite": True, "path10_deg": 1.25}
-    save_model(_fake_predictor(), DEFAULT_MODEL, out, 12, metrics, {}, provenance)
+    save_model(_fake_predictor(), out, 12, metrics, {}, provenance)
 
     assert {path.name for path in out.iterdir()} == set(BOOMS_MODEL_FILES) | {"release_manifest.json"}
     manifest = json.loads((out / "release_manifest.json").read_text())

@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from actuators.hydraulic_actuator import HydraulicActuatorNet
+from actuators.hydraulic_actuator import ACTIVATIONS, MLP, HydraulicActuatorNet
 from training.common import seed_everything
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,6 +132,12 @@ class Predictor:
                 f"joints={src.num_joints}"
             )
         self.src, self.net = src, src._model
+
+    def replace_network(self, hidden, activation):
+        """Swap in an untrained network of another size; inputs and outputs stay the same."""
+        self.src.meta["model"] |= {"hidden": list(hidden), "activation": activation}
+        network = MLP(CANONICAL_BOOMS_IN_DIM, CANONICAL_BOOMS_OUT_DIM, hidden, activation)
+        self.net = self.src._model = network.to(self.src.device)
 
     def next_velocity(self, q, vh, uh):
         src = self.src
@@ -351,13 +357,12 @@ def rest_loss(rv, scale, rest_weight):
     return rest_weight * (rv / scale).square().mean()
 
 
-def save_model(predictor, template, out, step, metrics, sensor_contract, provenance):
-    """Write the weights, normalisers and metadata; ``template`` supplies the architecture description."""
+def save_model(predictor, out, step, metrics, sensor_contract, provenance):
+    """Write the weights, normalisers, metadata and a manifest of their hashes."""
     out.mkdir(parents=True, exist_ok=True)
     src = predictor.src
     provenance = {**_json_safe(provenance), "step": step}
-    meta = json.loads((template / "model_meta.json").read_text())
-    meta["version"] = "actuator"
+    meta = {**src.meta, "version": "actuator"}
     meta["training"] = {
         **provenance,
         "input_velocity": "gyro",
@@ -390,7 +395,6 @@ def train(args):
     chunks, dev = load_chunks(args.out, "train"), load_chunks(args.out, "dev")
     split_path = args.out / "split_manifest.json"
     split = json.loads(split_path.read_text())
-    template = args.model or DEFAULT_MODEL
     provenance = {
         "dataset_manifest_sha256": split["dataset_manifest_sha256"],
         "split_manifest_sha256": digest(split_path),
@@ -398,7 +402,9 @@ def train(args):
         "start": portable_path(args.model) if args.model else "scratch",
     }
     seed_everything(args.seed)
-    p = Predictor(template, args.device)
+    p = Predictor(args.model or DEFAULT_MODEL, args.device)
+    if args.model is None:
+        p.replace_network(args.hidden, args.activation)
     p.net.train().requires_grad_(True)
     if args.model is None:
         init_scratch(p, chunks, args)
@@ -449,7 +455,7 @@ def train(args):
             args.max_seconds is not None and time.perf_counter() - budget_started >= args.max_seconds
         )
         if step % args.eval_every == 0 or step == args.steps or budget_expired:
-            save_model(p, template, out / "latest", step, {}, split["sensor_contract"], provenance)
+            save_model(p, out / "latest", step, {}, split["sensor_contract"], provenance)
             metrics = evaluate(out / "latest", dev, args.device, args.cases)
             score = selection_score(metrics)
             row = {
@@ -461,7 +467,7 @@ def train(args):
             history.append(row)
             if metrics["finite"] and score < best_score:
                 best_score = score
-                save_model(p, template, out, step, metrics, split["sensor_contract"], provenance)
+                save_model(p, out, step, metrics, split["sensor_contract"], provenance)
             (out / "history.json").write_text(json.dumps(history, indent=2) + "\n")
             print(json.dumps(row), flush=True)
             p.net.train()
@@ -502,6 +508,8 @@ def build_parser():
     parser.add_argument("--split", choices=("dev", "test"), default="test", help="Recordings for evaluate")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=731)
+    parser.add_argument("--hidden", type=int, nargs="+", default=[256, 256], help="Layer sizes from scratch")
+    parser.add_argument("--activation", choices=sorted(ACTIVATIONS), default="elu")
     parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument(
         "--max_seconds", type=float, help="Finish and save after this wall time, including pretraining"
