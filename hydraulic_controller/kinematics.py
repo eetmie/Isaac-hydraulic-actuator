@@ -92,6 +92,8 @@ class ExcavatorKinematics:
         path = cache / f"collision_{self.sha256[:16]}_{resolution}.pt"
         if path.is_file():
             return torch.load(path, map_location=self.device, weights_only=True)
+        if self.device == "cpu" and torch.cuda.is_available():  # seconds instead of minutes
+            return ExcavatorKinematics(self.path, "cuda", cache)._grid.cpu()
         axes = [torch.linspace(lo, hi, resolution, device=self.device) for lo, hi in self.limits[:3].tolist()]
         mesh = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
         hit = torch.zeros(len(mesh), dtype=torch.bool, device=self.device)
