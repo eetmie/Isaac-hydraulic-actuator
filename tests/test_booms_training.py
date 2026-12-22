@@ -1,4 +1,4 @@
-"""Fast tests for booms evaluation stratification, pitch metrics and acceptance rules."""
+"""Fast tests for booms evaluation, checkpoint selection and training settings."""
 
 from types import SimpleNamespace
 
@@ -9,9 +9,6 @@ import torch
 import training.train_booms as train_booms
 from actuators.hydraulic_actuator import MLP
 from training.train_booms import (
-    independent_test_available,
-    passes_acceptance_guard,
-    resolve_acceptance,
     selection_score,
     stratified_cases,
 )
@@ -109,108 +106,17 @@ def test_evaluate_reports_carriage_pitch_metrics(monkeypatch):
     assert {"rest10_pitch_deg", "stop_pitch_rate_rad_s"} <= result.keys()
 
 
-def test_selection_score_and_acceptance_guard_include_pitch():
-    baseline = _metrics()
+def test_selection_score_includes_pitch():
     better = _metrics(path=0.9)
-    pitch_worse = _metrics(path=0.9, pitch_path=0.65)
-    assert selection_score(better) < selection_score(baseline)
-    assert selection_score(pitch_worse) > selection_score(better)
-
-    assert passes_acceptance_guard(baseline, better)
-    assert not passes_acceptance_guard(baseline, pitch_worse)
-    assert not passes_acceptance_guard(baseline, _metrics(path=1.0))
-    assert not passes_acceptance_guard(baseline, _metrics(path=0.9, finite=False))
-    assert not passes_acceptance_guard(baseline, _metrics(path=0.9, rest_pitch=0.2))
-    assert not passes_acceptance_guard(baseline, _metrics(path=0.9, pitch_endpoint=0.9))
-    assert not passes_acceptance_guard(baseline, _metrics(path=0.9, stop_pitch=0.02))
-
-    small_pitch = _metrics(pitch_path=0.02)
-    assert passes_acceptance_guard(small_pitch, _metrics(path=0.9, pitch_path=0.09))
+    assert selection_score(better) < selection_score(_metrics())
+    assert selection_score(_metrics(path=0.9, pitch_path=0.65)) > selection_score(better)
 
 
-def test_independent_test_availability_requires_flag_and_test_chunks():
-    assert independent_test_available({"independent_test_available": True, "chunks": [{"split": "test"}]})
-    assert not independent_test_available(
-        {"independent_test_available": False, "chunks": [{"split": "test"}]}
-    )
-    assert not independent_test_available({"independent_test_available": True, "chunks": [{"split": "dev"}]})
-    assert not independent_test_available({"independent_test_available": True})
-
-
-def test_resolve_acceptance_uses_independent_test_when_available():
-    baseline_dev, candidate_dev = _metrics(), _metrics(path=0.9)
-    baseline_test, candidate_test = _metrics(path=2.0), _metrics(path=1.8)
-    decision = resolve_acceptance(
-        baseline_dev,
-        candidate_dev,
-        test_available=True,
-        allow_dev_only_acceptance=False,
-        baseline_test=baseline_test,
-        candidate_test=candidate_test,
-    )
-    assert decision["candidate_accepted"] is True
-    assert decision["acceptance_split"] == "test"
-    assert decision["baseline_metrics"]["path10_deg"] == 2.0
-    assert decision["candidate_metrics"]["path10_deg"] == 1.8
-    assert "independent test" in decision["note"]
-    assert "carriage-pitch" in decision["rule"]
-
-    rejected = resolve_acceptance(
-        baseline_dev,
-        candidate_dev,
-        test_available=True,
-        allow_dev_only_acceptance=True,
-        baseline_test=_metrics(path=2.0),
-        candidate_test=_metrics(path=2.1),
-    )
-    assert rejected["candidate_accepted"] is False
-
-
-def test_resolve_acceptance_requires_test_unless_dev_override_enabled():
-    baseline, better = _metrics(), _metrics(path=0.9)
-    blocked = resolve_acceptance(
-        baseline,
-        better,
-        test_available=False,
-        allow_dev_only_acceptance=False,
-    )
-    assert blocked["candidate_accepted"] is False
-    assert blocked["acceptance_split"] == "unavailable"
-    assert "WARNING" in blocked["note"]
-    assert "--allow_dev_only_acceptance" in blocked["note"]
-    assert "Baseline selected" in blocked["rule"]
-
-    override = resolve_acceptance(
-        baseline,
-        better,
-        test_available=False,
-        allow_dev_only_acceptance=True,
-    )
-    assert override["candidate_accepted"] is True
-    assert override["acceptance_split"] == "dev_override"
-    assert "dev split" in override["rule"]
-
-    pitch_rejected = resolve_acceptance(
-        baseline,
-        _metrics(path=0.9, pitch_path=0.7),
-        test_available=False,
-        allow_dev_only_acceptance=True,
-    )
-    assert pitch_rejected["candidate_accepted"] is False
-
-
-def test_parser_defaults_preserve_historical_training_settings():
+def test_parser_defaults_are_the_released_recipe():
     args = train_booms.build_parser().parse_args(["train"])
-    assert args.lr == 1e-5
-    assert args.weight_decay == 0.0
-    assert args.grad_clip == 2.0
-    assert args.lr_schedule == "fixed"
-    assert args.rest_weight == 0.2
-    assert args.pretrain_lr == 1e-3
-    assert args.pretrain_steps == 8000
-    assert args.pretrain_weight_decay == 1e-5
-    assert args.pretrain_grad_clip == 0.0
-    assert args.seed == 731
+    assert args.model is None  # from scratch
+    assert (args.pretrain_steps, args.steps, args.batch) == (20000, 5000, 1024)
+    assert (args.lr, args.lr_schedule, args.pose_noise) == (3e-4, "cosine", 0.1)
 
     overridden = train_booms.build_parser().parse_args(
         [

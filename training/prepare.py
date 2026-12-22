@@ -19,6 +19,9 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+# Recordings the released model_booms never trained on: one to pick the checkpoint, one normal and one slow to test it.
+DEV_GROUPS = ["robot:1792603617494646-pid-67749"]
+TEST_GROUPS = ["robot:1792676310556861-26765", "robot:1795021372535796-811282"]
 SLEW_FIELDS = ("u_rotate", "source_raw_row", "source_control_row", "command_timestamp_s", "state_age_s")
 TIMESTAMP_TOLERANCE_S = 1e-6
 
@@ -217,8 +220,6 @@ def prepare(root: Path, out: Path, dev_groups: list[str], test_groups: list[str]
         split_unit="collection_group",
         target="canonical same-packet gyro; no smoothing",
         groups={"train": sorted(available - dev - test), "dev": sorted(dev), "test": sorted(test)},
-        independent_test_available=bool(test),
-        note="Development selects checkpoints. Existing baseline may have seen these historical recordings.",
         chunks=rows,
     )
     (out / "split_manifest.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -229,8 +230,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=ROOT / "dataset/complete_dataset")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--dev-groups", nargs="+", default=["v2_20260909"])
-    parser.add_argument("--test-groups", nargs="*", default=[])
+    parser.add_argument("--dev-groups", nargs="+", default=DEV_GROUPS)
+    parser.add_argument("--test-groups", nargs="*", default=TEST_GROUPS)
     parser.add_argument(
         "--live", nargs="*", type=Path, default=[], help="Robot run directories with ticks.csv"
     )

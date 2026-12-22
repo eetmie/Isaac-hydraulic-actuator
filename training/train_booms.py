@@ -3,7 +3,7 @@
 Targets are the same-packet gyro rates from the complete dataset, without label smoothing.
 
     uv run --project ../.. python -m training.prepare --out runs/booms
-    uv run --project ../.. python -m training.train_booms train --out runs/booms --scratch
+    uv run --project ../.. python -m training.train_booms train --out runs/booms
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import sys
 import time
 from pathlib import Path
 
@@ -183,94 +182,6 @@ def selection_score(metrics):
     )
 
 
-def passes_acceptance_guard(baseline_metrics, candidate_metrics):
-    """Acceptance rule: improve 10s position, allow <=10% regression elsewhere with floors."""
-    if not candidate_metrics.get("finite", False):
-        return False
-    accepted = candidate_metrics["path10_deg"] < baseline_metrics["path10_deg"]
-    for metric, floor in (
-        ("rest10_deg", 0.1),
-        ("stop_rate_rad_s", 0.005),
-        ("pitch_path_deg", 0.1),
-        ("rest10_pitch_deg", 0.1),
-        ("stop_pitch_rate_rad_s", 0.005),
-    ):
-        accepted &= candidate_metrics[metric] <= max(floor, baseline_metrics[metric] * 1.1)
-    accepted &= candidate_metrics["30"]["endpoint_deg"] <= baseline_metrics["30"]["endpoint_deg"] * 1.1
-    accepted &= candidate_metrics["30"]["pitch_endpoint_deg"] <= max(
-        0.1, baseline_metrics["30"]["pitch_endpoint_deg"] * 1.1
-    )
-    return bool(accepted)
-
-
-def acceptance_rule(acceptance_split):
-    if acceptance_split == "test":
-        prefix = "Accept on independent test split only"
-    elif acceptance_split == "dev_override":
-        prefix = "Accept on dev split (--allow_dev_only_acceptance)"
-    else:
-        prefix = (
-            "Baseline selected: independent test split unavailable; enable dev-only acceptance to override"
-        )
-    return (
-        f"{prefix}: candidate must improve 10s position vs baseline and keep <=10% regression on "
-        "30s endpoints, rest/hold, stop, and carriage-pitch path/rest/stop "
-        "(floors 0.1deg/0.005rad/s)"
-    )
-
-
-def independent_test_available(split_manifest):
-    """The test split is independent only when declared and backed by test chunk rows."""
-    return bool(split_manifest.get("independent_test_available")) and any(
-        row.get("split") == "test" for row in split_manifest.get("chunks", ())
-    )
-
-
-def resolve_acceptance(
-    baseline_dev,
-    candidate_dev,
-    *,
-    test_available,
-    allow_dev_only_acceptance,
-    baseline_test=None,
-    candidate_test=None,
-):
-    """Decide candidate acceptance on the independent test split, or explicitly on dev."""
-    if test_available:
-        if baseline_test is None or candidate_test is None:
-            raise ValueError("Test metrics are required when an independent test split is available")
-        accepted = passes_acceptance_guard(baseline_test, candidate_test)
-        return {
-            "candidate_accepted": accepted,
-            "acceptance_split": "test",
-            "baseline_metrics": baseline_test,
-            "candidate_metrics": candidate_test,
-            "note": "Accepted/rejected on the independent test split; dev selected the training checkpoint.",
-            "rule": acceptance_rule("test"),
-        }
-    if allow_dev_only_acceptance:
-        accepted = passes_acceptance_guard(baseline_dev, candidate_dev)
-        return {
-            "candidate_accepted": accepted,
-            "acceptance_split": "dev_override",
-            "baseline_metrics": baseline_dev,
-            "candidate_metrics": candidate_dev,
-            "note": "No independent test split; dev-only acceptance explicitly allowed by --allow_dev_only_acceptance.",
-            "rule": acceptance_rule("dev_override"),
-        }
-    return {
-        "candidate_accepted": False,
-        "acceptance_split": "unavailable",
-        "baseline_metrics": baseline_dev,
-        "candidate_metrics": candidate_dev,
-        "note": (
-            "WARNING: no independent test split is available; candidate saved for inspection but "
-            "baseline selected. Pass --allow_dev_only_acceptance to accept on dev."
-        ),
-        "rule": acceptance_rule("unavailable"),
-    }
-
-
 @torch.no_grad()
 def evaluate(path, chunks, device, count=24):
     """Common causal-history evaluation for every candidate; no measured state feedback during rollouts."""
@@ -347,8 +258,7 @@ def evaluate(path, chunks, device, count=24):
 def init_scratch(p, chunks, args):
     """Re-initialise the network and fit its normalisers to the prepared data, then regress one step.
 
-    The historical baseline weights and normalisers were fitted to smoothed labels; a scratch model sees only the
-    prepared targets. One-step teacher-forced regression gives the rollout phase a usable start.
+    One-step teacher-forced regression gives the rollout phase a usable start.
     """
     seed_everything(args.seed)
     device = args.device
@@ -399,7 +309,7 @@ def init_scratch(p, chunks, args):
         opt.step()
         schedule.step()
         if step % 1000 == 0:
-            print(json.dumps({"label": "pretrain", "step": step, "loss": loss.item()}), flush=True)
+            print(json.dumps({"pretrain_step": step, "loss": loss.item()}), flush=True)
 
 
 def covered_poses(chunks, count=8192, cell=0.15, seconds=10.0, seed=0):
@@ -441,40 +351,19 @@ def rest_loss(rv, scale, rest_weight):
     return rest_weight * (rv / scale).square().mean()
 
 
-def save_candidate(predictor, original, out, step, label, metrics, sensor_contract, provenance=None):
+def save_model(predictor, template, out, step, metrics, sensor_contract, provenance):
+    """Write the weights, normalisers and metadata; ``template`` supplies the architecture description."""
     out.mkdir(parents=True, exist_ok=True)
     src = predictor.src
-    provenance = _json_safe(provenance or {})
-    baseline = provenance.get("baseline") or portable_path(original)
-    baseline_fingerprint = provenance.get("baseline_fingerprint")
-    baseline_dir = Path(baseline)
-    if not baseline_dir.is_absolute():
-        baseline_dir = ROOT / baseline_dir
-    if baseline_fingerprint is None and all((baseline_dir / name).is_file() for name in MODEL_FILES):
-        baseline_fingerprint = model_fingerprint(baseline_dir)
-    provenance.update(
-        {
-            "dataset_manifest_sha256": provenance.get("dataset_manifest_sha256"),
-            "split_manifest_sha256": provenance.get("split_manifest_sha256"),
-            "seed": provenance.get("seed"),
-            "baseline": portable_path(baseline),
-            "baseline_fingerprint": baseline_fingerprint,
-            "step": step,
-            "label": label,
-        }
-    )
-    meta = json.loads((original / "model_meta.json").read_text())
+    provenance = {**_json_safe(provenance), "step": step}
+    meta = json.loads((template / "model_meta.json").read_text())
     meta["version"] = "actuator"
     meta["training"] = {
         **provenance,
-        "parent": portable_path(original),
         "input_velocity": "gyro",
         "target_velocity": "gyro",
         "sensor_contract": _json_safe(sensor_contract),
-        "step": step,
         "development": _json_safe(metrics),
-        "test_seen": False,
-        "note": "Canonical raw-gyro training; parent's compiled bound is not guaranteed",
     }
     for name, value in (
         ("x_mean", src._x_mean),
@@ -489,7 +378,6 @@ def save_candidate(predictor, original, out, step, label, metrics, sensor_contra
     (out / "model_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     manifest = {
         "source": "training/train_booms.py",
-        "test_seen": False,
         **provenance,
         "files": {name: digest(out / name) for name in MODEL_FILES},
     }
@@ -497,44 +385,22 @@ def save_candidate(predictor, original, out, step, label, metrics, sensor_contra
 
 
 def train(args):
-    """Train a raw-gyro candidate and compare it to the frozen baseline."""
+    """Train on the recorded gyro rates; the development split picks the checkpoint, the test split only reports."""
     budget_started = time.perf_counter()
     chunks, dev = load_chunks(args.out, "train"), load_chunks(args.out, "dev")
     split_path = args.out / "split_manifest.json"
     split = json.loads(split_path.read_text())
-    test_available = independent_test_available(split)
-    test_chunks = load_chunks(args.out, "test") if test_available else None
-    baseline_metrics = evaluate(args.model, dev, args.device, args.cases)
-    (args.out / "baseline_dev.json").write_text(json.dumps(baseline_metrics, indent=2) + "\n")
-    baseline_test_metrics = (
-        evaluate(args.model, test_chunks, args.device, args.cases) if test_available else None
-    )
-    if baseline_test_metrics is not None:
-        (args.out / "baseline_test.json").write_text(json.dumps(baseline_test_metrics, indent=2) + "\n")
-    baseline_model = args.model.resolve()
-    baseline_fingerprint = model_fingerprint(baseline_model)
-    selection = {
-        "baseline": portable_path(baseline_model),
-        "baseline_fingerprint": baseline_fingerprint,
-        "baseline_metrics": baseline_metrics,
-        "budget": vars(args).copy(),
-        "candidates": {},
-    }
+    template = args.model or DEFAULT_MODEL
     provenance = {
         "dataset_manifest_sha256": split["dataset_manifest_sha256"],
         "split_manifest_sha256": digest(split_path),
         "seed": args.seed,
-        "baseline": str(baseline_model),
-        "baseline_fingerprint": baseline_fingerprint,
+        "start": portable_path(args.model) if args.model else "scratch",
     }
-    selection["dataset_manifest_sha256"] = provenance["dataset_manifest_sha256"]
-    selection["split_manifest_sha256"] = provenance["split_manifest_sha256"]
-    selection["budget"] = {k: str(v) if isinstance(v, Path) else v for k, v in selection["budget"].items()}
-    label = "actuator"
     seed_everything(args.seed)
-    p = Predictor(args.model, args.device)
+    p = Predictor(template, args.device)
     p.net.train().requires_grad_(True)
-    if args.scratch:
+    if args.model is None:
         init_scratch(p, chunks, args)
 
     def tensor(key):
@@ -578,22 +444,12 @@ def train(args):
         if schedule is not None:
             schedule.step()
         if not torch.isfinite(loss):
-            raise FloatingPointError(f"{label} training diverged at {step}")
+            raise FloatingPointError(f"Training diverged at {step}")
         budget_expired = (
             args.max_seconds is not None and time.perf_counter() - budget_started >= args.max_seconds
         )
         if step % args.eval_every == 0 or step == args.steps or budget_expired:
-            # Save a disposable *candidate artifact*, never overwrite the baseline.
-            save_candidate(
-                p,
-                args.model,
-                out / "latest",
-                step,
-                label,
-                {},
-                split["sensor_contract"],
-                provenance=provenance,
-            )
+            save_model(p, template, out / "latest", step, {}, split["sensor_contract"], provenance)
             metrics = evaluate(out / "latest", dev, args.device, args.cases)
             score = selection_score(metrics)
             row = {
@@ -605,21 +461,12 @@ def train(args):
             history.append(row)
             if metrics["finite"] and score < best_score:
                 best_score = score
-                save_candidate(
-                    p,
-                    args.model,
-                    out,
-                    step,
-                    label,
-                    metrics,
-                    split["sensor_contract"],
-                    provenance=provenance,
-                )
+                save_model(p, template, out, step, metrics, split["sensor_contract"], provenance)
             (out / "history.json").write_text(json.dumps(history, indent=2) + "\n")
-            print(json.dumps({"label": label, **row}), flush=True)
+            print(json.dumps(row), flush=True)
             p.net.train()
         elif step % 25 == 0:
-            print(json.dumps({"label": label, "step": step, "loss": loss.item()}), flush=True)
+            print(json.dumps({"step": step, "loss": loss.item()}), flush=True)
         if budget_expired:
             print(
                 f"Time budget reached after {step} rollout steps; saved best and latest weights", flush=True
@@ -629,83 +476,56 @@ def train(args):
     manifest = json.loads((out / "release_manifest.json").read_text())
     manifest["files"]["poses.npy"] = digest(out / "poses.npy")
     (out / "release_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    selection["candidates"][label] = json.loads((out / "model_meta.json").read_text())["training"]
-    candidate_dev_metrics = selection["candidates"][label]["development"]
-    candidate_test_metrics = evaluate(out, test_chunks, args.device, args.cases) if test_available else None
-    decision = resolve_acceptance(
-        baseline_metrics,
-        candidate_dev_metrics,
-        test_available=test_available,
-        allow_dev_only_acceptance=args.allow_dev_only_acceptance,
-        baseline_test=baseline_test_metrics,
-        candidate_test=candidate_test_metrics,
-    )
-    accepted = decision["candidate_accepted"]
-    selection["dev_metrics"] = {"baseline": baseline_metrics, "candidate": candidate_dev_metrics}
-    selection["test_metrics"] = (
-        {"baseline": baseline_test_metrics, "candidate": candidate_test_metrics} if test_available else None
-    )
-    selection["acceptance_split"] = decision["acceptance_split"]
-    selection["selection_note"] = decision["note"]
-    selection["selected"] = str(out.resolve() if accepted else args.model.resolve())
-    selection["selected_fingerprint"] = model_fingerprint(Path(selection["selected"]))
-    selection["candidate_accepted"] = bool(accepted)
-    selection["rule"] = decision["rule"]
-    (args.out / "selection.json").write_text(json.dumps(selection, indent=2) + "\n")
-    if decision["acceptance_split"] == "unavailable":
-        print(decision["note"], file=sys.stderr, flush=True)
-    print(
-        json.dumps(
-            {
-                "selected": selection["selected"],
-                "candidate_accepted": bool(accepted),
-                "acceptance_split": decision["acceptance_split"],
-                "note": decision["note"],
-            }
-        ),
-        flush=True,
-    )
+    results = {
+        name: evaluate(out, load_chunks(args.out, name), args.device, args.cases)
+        for name in ("dev", "test")
+        if split["groups"][name]
+    }
+    record = {"settings": _json_safe(vars(args)), **results}
+    (args.out / "results.json").write_text(json.dumps(record, indent=2) + "\n")
+    for name, metrics in results.items():
+        print(summary(name, metrics), flush=True)
+
+
+def summary(name, metrics):
+    paths = ", ".join(f"{metrics[s]['path_deg']:.2f} deg over {s} s" for s in ("1", "10", "30"))
+    return f"{name}: mean joint angle error {paths}; drift at rest {metrics['rest10_deg']:.2f} deg in 10 s"
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("train", "evaluate"))
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    parser.add_argument("--split", choices=("development", "test"), default="development")
+    parser.add_argument(
+        "--model", type=Path, help="Continue from this model instead of scratch; evaluate: score this model"
+    )
+    parser.add_argument("--split", choices=("dev", "test"), default="test", help="Recordings for evaluate")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=731)
-    parser.add_argument("--steps", type=int, default=400)
+    parser.add_argument("--steps", type=int, default=5000)
     parser.add_argument(
         "--max_seconds", type=float, help="Finish and save after this wall time, including pretraining"
     )
     parser.add_argument("--horizon", type=int, default=100)
-    parser.add_argument("--batch", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--batch", type=int, default=1024)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--grad_clip", type=float, default=2.0)
-    parser.add_argument("--lr_schedule", choices=("fixed", "cosine"), default="fixed")
+    parser.add_argument("--lr_schedule", choices=("fixed", "cosine"), default="cosine")
     parser.add_argument("--rest_weight", type=float, default=0.2)
     parser.add_argument(
         "--pose_noise",
         type=float,
-        default=0.0,
+        default=0.1,
         help="Joint angle offset per training window [rad, std]; keeps the model from memorizing sparse poses",
     )
-    parser.add_argument("--eval_every", type=int, default=100)
-    parser.add_argument("--cases", type=int, default=24)
+    parser.add_argument("--eval_every", type=int, default=500)
+    parser.add_argument("--cases", type=int, default=48)
     parser.add_argument(
-        "--scratch",
-        action="store_true",
-        help="Start from random weights and normalisers fitted to the prepared data, not from --model",
-    )
-    parser.add_argument(
-        "--pretrain_steps", type=int, default=8000, help="One-step regression updates for --scratch"
-    )
-    parser.add_argument(
-        "--allow_dev_only_acceptance",
-        action="store_true",
-        help="Allow candidate acceptance on dev when no independent test split is available",
+        "--pretrain_steps",
+        type=int,
+        default=20000,
+        help="One-step regression updates when starting from scratch",
     )
     parser.add_argument("--pretrain_lr", type=float, default=1e-3)
     parser.add_argument("--pretrain_weight_decay", type=float, default=1e-5)
@@ -721,26 +541,14 @@ def main():
     torch.set_num_threads(2)
     args.out.mkdir(parents=True, exist_ok=True)
     if args.mode == "train":
-        if (args.out / "selection.json").exists():
-            raise FileExistsError("Use a new --out for another experiment; the selection is frozen")
+        if (args.out / "results.json").exists():
+            raise FileExistsError("Use a new --out for another experiment")
         train(args)
     else:
-        selection = json.loads((args.out / "selection.json").read_text())
-        split = "test" if args.split == "test" else "dev"
-        baseline = Path(selection["baseline"])
-        if not baseline.is_absolute():
-            baseline = ROOT / baseline
-        paths = {
-            "baseline": baseline,
-            "candidate": args.out / "model",
-        }
-        paths = {name: path for name, path in paths.items() if name == "baseline" or path.exists()}
-        results = {
-            name: evaluate(path, load_chunks(args.out, split), args.device, args.cases)
-            for name, path in paths.items()
-        }
-        (args.out / f"evaluation_{split}.json").write_text(json.dumps(results, indent=2) + "\n")
-        print(json.dumps(results, indent=2))
+        model = args.model or args.out / "model"
+        metrics = evaluate(model, load_chunks(args.out, args.split), args.device, args.cases)
+        print(json.dumps(metrics, indent=2))
+        print(summary(args.split, metrics))
 
 
 if __name__ == "__main__":

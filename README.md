@@ -86,16 +86,14 @@ uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --rep
     --local-dir dataset/complete_dataset
 
 uv run --project ../.. python -m training.prepare --out runs/booms
-uv run --project ../.. python -m training.train_booms train --out runs/booms --scratch --pretrain_steps 20000 \
-    --steps 5000 --batch 1024 --lr 3e-4 --lr_schedule cosine --pose_noise 0.1
+uv run --project ../.. python -m training.train_booms train --out runs/booms
 uv run --project ../.. python -m training.train_slew --out runs/slew
 ```
 
 `prepare --live DIR...` adds logged closed-loop runs of the robot (`ticks.csv`), and `--dev-groups` and
-`--test-groups` hold recordings out. The development split selects the checkpoint, the test split decides
-whether it replaces the current model; the limits of that check are estimates. The shipped `model_booms` was
-trained with these settings, but also on robot runs that are not in the published dataset; they matter most for
-slow, controlled motion.
+`--test-groups` hold recordings out. The development split selects the checkpoint, the test split only reports.
+The shipped `model_booms` was trained with these settings, but also on robot runs that are not in the published
+dataset; they matter most for slow, controlled motion.
 
 **Controller.** No simulator is launched: the actuator MLP is the plant, in batched Torch on the GPU.
 

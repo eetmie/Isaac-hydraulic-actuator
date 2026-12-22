@@ -11,8 +11,8 @@ import torch
 from training.train_booms import (
     DEFAULT_MODEL,
     digest,
-    model_fingerprint,
-    save_candidate,
+    portable_path,
+    save_model,
 )
 from training.train_booms import MODEL_FILES as BOOMS_MODEL_FILES
 from training.train_slew import (
@@ -22,16 +22,6 @@ from training.train_slew import (
     save,
 )
 from training.train_slew import MODEL_FILES as SLEW_MODEL_FILES
-
-PROVENANCE_FIELDS = (
-    "dataset_manifest_sha256",
-    "split_manifest_sha256",
-    "seed",
-    "baseline",
-    "baseline_fingerprint",
-    "step",
-    "label",
-)
 
 
 def _fake_predictor():
@@ -67,92 +57,30 @@ def _slew_info():
     }
 
 
-def test_booms_save_candidate_writes_manifest_and_portable_provenance(tmp_path):
-    original = DEFAULT_MODEL
-    sensor_contract = json.loads((original / "model_meta.json").read_text())["training"]["sensor_contract"]
-    baseline_fingerprint = model_fingerprint(original)
+def test_booms_save_model_writes_manifest_and_provenance(tmp_path):
     provenance = {
         "dataset_manifest_sha256": "a" * 64,
         "split_manifest_sha256": "b" * 64,
         "seed": 7,
-        "baseline": str(original),
-        "baseline_fingerprint": baseline_fingerprint,
+        "start": "scratch",
     }
-    out = tmp_path / "candidate"
-    save_candidate(
-        _fake_predictor(),
-        original,
-        out,
-        12,
-        "actuator",
-        {"finite": True, "path10_deg": 1.25},
-        sensor_contract,
-        provenance=provenance,
-    )
+    out, metrics = tmp_path / "model", {"finite": True, "path10_deg": 1.25}
+    save_model(_fake_predictor(), DEFAULT_MODEL, out, 12, metrics, {}, provenance)
 
     assert {path.name for path in out.iterdir()} == set(BOOMS_MODEL_FILES) | {"release_manifest.json"}
     manifest = json.loads((out / "release_manifest.json").read_text())
     assert manifest["source"] == "training/train_booms.py"
-    assert manifest["test_seen"] is False
-    assert set(manifest["files"]) == set(BOOMS_MODEL_FILES)
-    assert "release_manifest.json" not in manifest["files"]
-    for name, expected in manifest["files"].items():
-        assert expected == digest(out / name)
-    assert digest(out / "release_manifest.json") not in manifest["files"].values()
-    for field in PROVENANCE_FIELDS:
-        assert field in manifest
-    assert manifest["dataset_manifest_sha256"] == "a" * 64
-    assert manifest["split_manifest_sha256"] == "b" * 64
-    assert manifest["seed"] == 7
-    assert manifest["baseline"] == "models/model_booms"
-    assert not Path(manifest["baseline"]).is_absolute()
-    assert manifest["baseline_fingerprint"] == baseline_fingerprint
-    assert manifest["step"] == 12
-    assert manifest["label"] == "actuator"
-
-    meta = json.loads((out / "model_meta.json").read_text())
-    training = meta["training"]
-    assert meta["version"] == "actuator"
-    assert training["parent"] == "models/model_booms"
-    assert not Path(training["parent"]).is_absolute()
-    assert training["baseline"] == "models/model_booms"
-    assert training["baseline_fingerprint"] == baseline_fingerprint
-    assert training["dataset_manifest_sha256"] == "a" * 64
-    assert training["split_manifest_sha256"] == "b" * 64
-    assert training["seed"] == 7
-    assert training["step"] == 12
-    assert training["label"] == "actuator"
-    assert training["development"] == {"finite": True, "path10_deg": 1.25}
+    assert manifest["files"] == {name: digest(out / name) for name in BOOMS_MODEL_FILES}
+    training = json.loads((out / "model_meta.json").read_text())["training"]
+    for record in (manifest, training):
+        assert {key: record[key] for key in provenance} == provenance
+        assert record["step"] == 12
+    assert training["development"] == metrics
 
 
-def test_booms_save_candidate_keeps_external_paths_as_strings(tmp_path):
-    original = tmp_path / "external_parent"
-    original.mkdir()
-    (original / "model_meta.json").write_text((DEFAULT_MODEL / "model_meta.json").read_text())
-    baseline = tmp_path / "external_baseline"
-    provenance = {
-        "dataset_manifest_sha256": "c" * 64,
-        "split_manifest_sha256": "d" * 64,
-        "seed": 11,
-        "baseline": str(baseline),
-        "baseline_fingerprint": {},
-    }
-    out = tmp_path / "candidate"
-    save_candidate(
-        _fake_predictor(),
-        original,
-        out,
-        1,
-        "actuator",
-        {},
-        {},
-        provenance=provenance,
-    )
-    meta = json.loads((out / "model_meta.json").read_text())
-    manifest = json.loads((out / "release_manifest.json").read_text())
-    assert meta["training"]["parent"] == str(original.resolve())
-    assert meta["training"]["baseline"] == str(baseline.resolve())
-    assert manifest["baseline"] == str(baseline.resolve())
+def test_paths_are_stored_relative_to_the_repository_or_as_strings(tmp_path):
+    assert portable_path(DEFAULT_MODEL) == "models/model_booms"
+    assert portable_path(tmp_path) == str(tmp_path.resolve())
 
 
 def test_slew_save_writes_explicit_manifest_without_self_hash(tmp_path):
