@@ -1,53 +1,17 @@
 {
-  "version": 2,
-  "settings": {
-    "dt": 0.01,
-    "decimation": 5,
-    "speed_max": 0.12,
-    "pitch_rate_max": 0.3,
-    "joint_margin": 0.06,
-    "lookahead": 0.8,
-    "velocity_limit": 2.0
-  },
-  "policy_hz": 20.0,
-  "model_path": "models/model_booms",
+  "version": 3,
+  "policy_hz": 20,
+  "model": "models/model_booms",
   "model_files": {
-    "model_meta.json": "bddf3534cd3b2bff8555cd71f3946dc0f81dc9c736e448a7998963df62714141",
-    "mlp_state_dict.pt": "b848cb29a02c0911872d4b55653e655508f2553d7c903db191925975b1adf1f4",
-    "x_mean.npy": "df1a41e1769cc998733419eb2831d2e79335fcc28c168750b0b09abea0f2df64",
-    "x_std.npy": "4d95bf16f8ee48b1099e7d325b3666d78a0a85f29a0b6bc646b3a09a6b14eb0c",
-    "y_mean.npy": "ded21946e0084648263dff79d16a6f766d022d1879afce667a87231671ebafc6",
-    "y_std.npy": "c63c5d0ddda5e0769da06580f1573e236ba622f9a46d697ed404914d600d6981"
+    "model_meta.json": "2e6df46f1af905020391e8d8420731b8777cfe3bd9f6d745d4fb37dc64fba56e",
+    "mlp_state_dict.pt": "7b39038fab0814fc5067ae8a51d1e3c5482439d897941e5dacef2abafa8f26d7",
+    "x_mean.npy": "e4b8ac93046a6c01a954c6387d4946c8ce7c1774e744a4cacac24b4a9230def1",
+    "x_std.npy": "6d49742f6ca067f3d3c7a04a415b1099ab378d0464135efa27ab7c5aad26cd3a",
+    "y_mean.npy": "1b2328337ccec7f2b10828402dc308f62be00a7bf428887f5610517938171b79",
+    "y_std.npy": "68f57e43836212b7bdeed901a37adbf8ae9a7ee44b318270290b3d13c4d7e34c"
   },
-  "extra_model_paths": [
-    "models/model_booms_v5"
-  ],
-  "asset_path": "assets/excavator_bucket_rocking.usd",
+  "asset": "assets/excavator_bucket_rocking.usd",
   "asset_sha256": "8fd10b976aea8822f9c3e9bc4a15abb18c35db110818ba771597c2172b39472f",
-  "joint_names": [
-    "revolute_lift",
-    "revolute_tilt",
-    "revolute_tool",
-    "revolute_carriage_pitch"
-  ],
-  "tip_path": "/excavator/bucket/ee_tip",
-  "command_frame": "lower_carriage_XZ_pitch_about_positive_Y",
-  "tracked_twist": "arm_joints_only",
-  "action_transform": "tanh",
-  "observation_dim": 176,
-  "observation_fields": [
-    "q",
-    "current_and_past_v_every_20ms",
-    "past_commanded_u",
-    "pivot_xz",
-    "sin_pitch",
-    "cos_pitch",
-    "arm_pivot_twist",
-    "admitted_command",
-    "command_minus_arm_pivot_twist",
-    "lookahead"
-  ],
-  "tracked_point": "pivot",
   "sensors": {
     "version": 1,
     "roles": [
@@ -68,33 +32,59 @@
       0.0
     ]
   },
-  "sensor_randomization": {
-    "gyro_noise_std": 0.005,
-    "gyro_bias_max": 0.003,
-    "angle_noise_std": 0.003,
-    "delay_max_steps": 2
-  },
-  "motion_start": {
-    "prob": 0.3,
-    "seconds": 1.2
-  },
-  "joint_speed_limits_rad_s": [
+  "tracked_point": "bucket pivot, arm joints only",
+  "observation_dim": 176,
+  "observation": [
+    "q (boom, arm, bucket, carriage pitch)",
+    "joint rates every 20 ms from now to -0.4 s",
+    "sent valve commands every 30 ms from now to -0.6 s",
+    "pivot x, z, sin and cos of the bucket angle",
+    "pivot twist",
+    "admitted reference twist",
+    "reference pose minus pose, at most gap_limit",
+    "reference twist at each lookahead time minus now"
+  ],
+  "lookahead_s": [
+    0.05,
+    0.1,
+    0.15,
+    0.2
+  ],
+  "action": "valves = tanh(output)",
+  "joint_speeds_rad_s": [
     [
-      0.17694191634655,
-      0.2867313027381897
+      0.17546652257442474,
+      0.28690555691719055
     ],
     [
-      0.4150800406932831,
-      0.369143545627594
+      0.38374778628349304,
+      0.3685109615325928
     ],
     [
-      0.742302656173706,
-      0.5784570574760437
+      0.662043035030365,
+      0.6152476072311401
     ]
   ],
-  "governor_joint_speed_margin": 0.8,
-  "lookahead": {
-    "steps": 4,
-    "meaning": "requested twist at policy steps k+1..k+N minus at k [m/s, m/s, rad/s], step-major; zeros hold the current request"
+  "governor_margin": 0.8,
+  "gap_limit": [
+    0.02865912951529026,
+    0.07690595090389252
+  ],
+  "smooth_range_mm_s": [
+    40,
+    60
+  ],
+  "actor": {
+    "hidden_dims": [
+      128,
+      128
+    ],
+    "activation": "elu",
+    "obs_normalization": true,
+    "distribution_cfg": {
+      "class_name": "GaussianDistribution",
+      "init_std": 0.1,
+      "std_type": "scalar"
+    }
   }
 }
