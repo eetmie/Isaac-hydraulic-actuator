@@ -2,15 +2,11 @@
 
 Run from the actuator repository with the parent Isaac Lab environment:
 uv run --project ../.. python -m training.prepare --out runs/booms
-
-``--live`` adds logs of controller runs on the robot (directories with a ``ticks.csv`` from the robot's
-``tools/ppo_live.py``). Each is a collection group of its own, named ``live:<directory>``. They carry no slew data.
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import shutil
@@ -68,38 +64,13 @@ def _validate_slew_fields(chunk, name: str, n: int, recording: dict) -> dict | N
     return arrays
 
 
-def live_chunks(run: Path, max_gap: int = 3, min_rows: int = 300) -> list[dict[str, np.ndarray]]:
-    """Contiguous 100 Hz chunks of a robot run; up to ``max_gap - 1`` lost ticks in a row are interpolated."""
-    with (run / "ticks.csv").open(newline="") as stream:
-        header, *rows = csv.reader(stream)
-    column = dict(zip(header, np.array(rows, dtype=float).T))
-    tick = column["tick"].astype(int)
-    chunks = []
-    for part in np.split(np.arange(len(tick)), np.flatnonzero(np.diff(tick) > max_gap) + 1):
-        ticks = np.arange(tick[part[0]], tick[part[-1]] + 1)
-        if len(ticks) < min_rows:
-            continue
-        held = part[np.searchsorted(tick[part], ticks, side="right") - 1]
-        joints = ("boom", "arm", "bucket", "pitch")
-        q, v = (
-            np.stack([np.interp(ticks, tick[part], column[f"{name}_{j}"][part]) for j in joints], 1)
-            for name in ("q", "v")
-        )
-        u = np.stack([column[f"applied_{j}"][held] for j in joints[:3]], 1)
-        arrays = {"t": (ticks - ticks[0]) * 0.01}
-        arrays |= {k: x.astype(np.float32) for k, x in dict(q=q, v=v, target_q=q, target_v=v, u=u).items()}
-        chunks.append(arrays)
-    return chunks
-
-
-def prepare(root: Path, out: Path, dev_groups: list[str], test_groups: list[str], live=()) -> dict:
+def prepare(root: Path, out: Path, dev_groups: list[str], test_groups: list[str]) -> dict:
     """Keep collection groups whole and verify each chunk before copying it."""
     manifest_path = root / "dataset.json"
     manifest = json.loads(manifest_path.read_text())
     if manifest["format"] != "kaivuri-complete-actuator-v1" or manifest["training_hz"] != 100:
         raise ValueError("Expected the canonical complete actuator dataset at 100 Hz")
-    live = {f"live:{run.name}": run for run in live}
-    available = {r["collection_group"] for r in manifest["recordings"]} | live.keys()
+    available = {r["collection_group"] for r in manifest["recordings"]}
     dev, test = set(dev_groups), set(test_groups)
     if not dev or dev & test or not (dev | test) <= available or not available - dev - test:
         raise ValueError("Require disjoint known train/dev/test groups and nonempty train/dev")
@@ -195,24 +166,6 @@ def prepare(root: Path, out: Path, dev_groups: list[str], test_groups: list[str]
         destination = out / "data" / row["split"] / Path(row["source"]).name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / row["source"], destination)
-    for group, run in live.items():
-        split = "dev" if group in dev else "test" if group in test else "train"
-        for i, arrays in enumerate(live_chunks(run)):
-            destination = out / "data" / split / f"live_{run.name}_{i:03d}.npz"
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(destination, **arrays)
-            rows.append(
-                dict(
-                    source=f"live/{destination.name}",
-                    split=split,
-                    recording=run.name,
-                    collection_group=group,
-                    generation="live",
-                    rows=len(arrays["t"]),
-                    sha256=_digest_file(destination),
-                    imu=None,
-                )
-            )
     report = dict(
         dataset_manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
         dataset=str(root.resolve()),
@@ -232,11 +185,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dev-groups", nargs="+", default=DEV_GROUPS)
     parser.add_argument("--test-groups", nargs="*", default=TEST_GROUPS)
-    parser.add_argument(
-        "--live", nargs="*", type=Path, default=[], help="Robot run directories with ticks.csv"
-    )
     args = parser.parse_args()
-    report = prepare(args.dataset, args.out, args.dev_groups, args.test_groups, args.live)
+    report = prepare(args.dataset, args.out, args.dev_groups, args.test_groups)
     print(
         json.dumps(
             {
