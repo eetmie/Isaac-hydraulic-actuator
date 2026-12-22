@@ -46,6 +46,10 @@ predictions, never the real angles, so the error grows with time. The IMUs on th
 of the error is theirs. The slew number is a bit optimistic: only three recordings have slewing in them, so the same
 one also picked the checkpoint.
 
+The valves are cheap toy valves. In the recordings the joints barely move below about 30 % command and gain little speed
+above 60 %, and they slow each other down when they move together, since they share one pump. So the controller rarely
+has a reason to open a valve much further than 50 %.
+
 ## And the controller?
 
 ![Path and speed on a circle, PID and learned controller](media/controller_circle.png)
