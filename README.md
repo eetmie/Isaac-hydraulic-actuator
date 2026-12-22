@@ -91,7 +91,8 @@ from [Yang et al.](https://arxiv.org/abs/2010.14038) and
 [Terenzi and Hutter](https://arxiv.org/abs/2308.11478), and sizes from our recorded scoops.
 
 The soil is simulated (MPM), but the MLPs know nothing about forces. So the push of the soil slows the joints with a
-simple valve formula, tuned until they slow down and stick about as often as in our real digging. Good for watching
+simple valve formula. It was first tuned until they slow down and stick about as often as in our real digging; the table
+is from then. The joints are now 1.6 times as strong, so that most scoops finish. Good for watching
 how the controller handles contact, not for measuring digging forces.
 
 It needs an NVIDIA GPU and about 1 GB of its memory. On an RTX 5080 a 20 ms soil step

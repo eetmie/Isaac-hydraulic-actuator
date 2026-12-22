@@ -19,8 +19,8 @@ BASE = 0.22  # height of the machine's origin above the floor of the soil box [m
 BOX = np.array([[0.32, 0.86], [-0.15, 0.15]])  # soil box in x and y [m]
 DEPTH = 0.14  # mean soil depth [m]
 # Joint torques [N m] at which the soil holds boom, arm and bucket still. The machine's real limits are not known:
-# these make the joints slow down and stick about as often as in recorded digging.
-HOLDING_TORQUE = (34.0, 29.0, 12.0)
+# (34, 29, 12) made the joints slow down and stick about as often as in recorded digging, but too many scoops gave up.
+HOLDING_TORQUE = (54.0, 46.0, 19.0)
 HOME = (-0.5498, 1.2549, -0.7540, 0.0)  # joint angles from which scoops are solved [rad]
 
 

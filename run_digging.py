@@ -26,6 +26,7 @@ PATIENCE = 0.025  # the target waits while the bucket is further behind than thi
 REST = 0.8  # pause at the end of a scoop [s]
 GIVE_UP = 4.0  # a scoop ends when its target has waited this long [s]
 REQUESTED, ACTUAL, GROUND = (0.224, 0.529, 0.898, 1.0), (0.851, 0.349, 0.149, 1.0), (0.62, 0.50, 0.34, 1.0)
+BUCKET = (0.2, 0.7, 0.4, 1.0)
 
 
 class Digging:
@@ -52,6 +53,7 @@ class Digging:
         self.session.submit(self.path, self.path[0, :2])
         self.step, self.rest, self.waited = 0, 0.0, 0.0
         self.trace = []  # time, edge x and z, path error, angle error, joint speed shares
+        self.commands = []  # valve commands of boom, arm and bucket at the times of the trace
 
     @property
     def done(self) -> bool:
@@ -71,6 +73,7 @@ class Digging:
             pose = self.kin.pose_jacobian(self.s["q"])[0][0].cpu().numpy()
             error, turned = path_error(self.path, pose, self.session.progress)
             self.trace.append((self.step * DT, *pose[:2], error, turned, *self.kept[0].tolist()))
+            self.commands.append(self.valves[0].tolist())
         if self.session.phase == "hold":
             self.rest += DT
         else:
@@ -131,6 +134,7 @@ class Window:
         if not headless:
             self.viewer.ui.io.set_ini_filename("")  # no imgui.ini wherever this is started
         self.viewer.register_ui_callback(self._path_plot, position="free")
+        self.viewer.register_ui_callback(self._command_plot, position="free")
         self.viewer.register_ui_callback(self._side_panel, position="side")
         self.viewer.set_reset_callback(self._skip)
 
@@ -150,6 +154,7 @@ class Window:
             viewer.log_scalar("path error [mm]", 1000 * error, clear=new)
             viewer.log_scalar("soil force on the bucket [N]", digging.force, clear=new)
             viewer.log_scalar("speed left of the slowest joint [%]", 100 * min(boom, arm, bucket), clear=new)
+            viewer.log_scalar("real-time factor", self.pace)
         viewer.end_frame()
 
     def _path_plot(self, imgui) -> None:
@@ -157,7 +162,7 @@ class Window:
         width = 400 * scale  # like the graphs below it
         corner = imgui.ImVec2(imgui.get_io().display_size.x - width - 10 * scale, 10 * scale)
         imgui.set_next_window_pos(corner, imgui.Cond_.first_use_ever)
-        imgui.set_next_window_size(imgui.ImVec2(width, 330 * scale), imgui.Cond_.first_use_ever)
+        imgui.set_next_window_size(imgui.ImVec2(width, 250 * scale), imgui.Cond_.first_use_ever)
         if imgui.begin("Scoop path")[0] and implot.begin_plot(
             "##path", imgui.ImVec2(-1, -1), implot.Flags_.equal
         ):
@@ -166,21 +171,37 @@ class Window:
             implot.setup_legend(implot.Location_.south, implot.LegendFlags_.horizontal)
             implot.setup_axes_limits(*(1000 * BOX[0]), -200, 80, implot.Cond_.once)
             x = np.linspace(*BOX[0], 80)
-            self._line("soil at the start", x, digging.surface(x), GROUND, 1.5)
-            self._line("requested", *digging.path[:, :2].T, REQUESTED, 2.0)
+            self._line("soil at the start", 1000 * x, 1000 * digging.surface(x), GROUND, 1.5)
+            self._line("requested", *(1000 * digging.path[:, :2].T), REQUESTED, 2.0)
             if digging.trace:
-                self._line("actual", *np.array(digging.trace)[:, 1:3].T, ACTUAL, 2.5)
+                self._line("actual", *(1000 * np.array(digging.trace)[:, 1:3].T), ACTUAL, 2.5)
+            implot.end_plot()
+        imgui.end()
+
+    def _command_plot(self, imgui) -> None:
+        implot, digging, scale = self.implot, self.digging, self.viewer.ui.dpi_scale
+        width = 400 * scale
+        corner = imgui.ImVec2(imgui.get_io().display_size.x - 2 * (width + 10 * scale), 10 * scale)
+        imgui.set_next_window_pos(corner, imgui.Cond_.first_use_ever)
+        imgui.set_next_window_size(imgui.ImVec2(width, 250 * scale), imgui.Cond_.first_use_ever)
+        if imgui.begin("Valve commands")[0] and implot.begin_plot("##commands", imgui.ImVec2(-1, -1)):
+            implot.setup_axes("time in the scoop [s]", "command [%]", implot.AxisFlags_.auto_fit)
+            implot.setup_legend(implot.Location_.south, implot.LegendFlags_.horizontal)
+            implot.setup_axis_limits(implot.ImAxis_.y1, -105, 105, implot.Cond_.always)
+            if digging.trace:
+                seconds = np.array(digging.trace)[:, 0]
+                for name, values, color in zip(
+                    ("boom", "arm", "bucket"), 100 * np.array(digging.commands).T, (REQUESTED, ACTUAL, BUCKET)
+                ):
+                    self._line(name, seconds, values, color, 2.0)
             implot.end_plot()
         imgui.end()
 
     def _line(self, name: str, x: np.ndarray, z: np.ndarray, color: tuple, weight: float) -> None:
-        """Draw a line through points given in meters."""
         from imgui_bundle import ImVec4
 
         spec = self.implot.Spec(line_color=ImVec4(*color), line_weight=weight * self.viewer.ui.dpi_scale)
-        self.implot.plot_line(
-            name, *(np.ascontiguousarray(1000 * v, dtype=np.float64) for v in (x, z)), spec=spec
-        )
+        self.implot.plot_line(name, *(np.array(v, dtype=np.float64, order="C") for v in (x, z)), spec=spec)
 
     def _side_panel(self, imgui) -> None:
         digging, soil = self.digging, self.digging.soil
