@@ -89,22 +89,27 @@ def validate_stroke(kin, q: torch.Tensor, points: np.ndarray, box: np.ndarray, a
 class DrawingSession:
     """A reference which holds, approaches a stroke in a straight line and follows it at cruise speed.
 
-    The reference runs on time alone, accelerating and braking at ``ACCELERATION``.
+    The reference accelerates and brakes at ``ACCELERATION``. It runs on time alone, unless ``patience`` [m] is given:
+    then it waits for an arm that is further behind than that.
     """
 
-    def __init__(self, pose: np.ndarray, speed: float):
-        self.speed, self.angle = speed, float(pose[2])
+    def __init__(self, pose: np.ndarray, speed: float, patience: float = np.inf):
+        self.speed, self.angle, self.patience = speed, float(pose[2]), patience
         self.cancel(pose[:2])
 
     def cancel(self, position: np.ndarray) -> None:
         """Hold ``position`` [m]."""
-        self.points, self.distance = np.array([position, position], dtype=float), np.zeros(2)
+        self.points, self.distance = np.array([[*position, self.angle]] * 2, dtype=float), np.zeros(2)
         self.progress = self.rate = self.approach = 0.0
 
     def submit(self, path: np.ndarray, position: np.ndarray) -> None:
-        """Follow ``path`` [N, 2] m after a straight approach from ``position``."""
-        self.points = np.vstack((position, path)).astype(float)
-        self.distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(self.points, axis=0), axis=1))]
+        """Follow ``path`` [N, 2] m after a straight approach from ``position``; a third column turns the bucket [rad]."""
+        path = np.asarray(path, dtype=float)
+        if path.shape[1] == 2:
+            path = np.column_stack((path, np.full(len(path), self.angle)))
+        self.points = np.vstack(([*position, path[0, 2]], path))
+        steps = np.diff(self.points[:, :2], axis=0)
+        self.distance = np.r_[0.0, np.cumsum(np.linalg.norm(steps, axis=1))]
         self.progress = self.rate = 0.0
         self.approach = float(self.distance[1])
 
@@ -115,13 +120,18 @@ class DrawingSession:
         return "approach" if self.progress < self.approach else "drawing"
 
     @property
+    def pose(self) -> np.ndarray:
+        """Reference tip position and bucket angle [m, m, rad]."""
+        return np.array([np.interp(self.progress, self.distance, column) for column in self.points.T])
+
+    @property
     def reference(self) -> np.ndarray:
         """Reference tip position [m]."""
-        return np.array([np.interp(self.progress, self.distance, self.points[:, axis]) for axis in range(2)])
+        return self.pose[:2]
 
     def advance(self, dt: float) -> np.ndarray:
-        """Move the reference on by ``dt`` and return its mean velocity [m/s]."""
-        left, before = self.distance[-1] - self.progress, self.reference
+        """Move the reference on by ``dt`` and return its mean twist [m/s, m/s, rad/s]."""
+        left, before = self.distance[-1] - self.progress, self.pose
         brake = np.sqrt(2 * ACCELERATION * left)
         change = ACCELERATION * dt
         self.rate = min(
@@ -130,18 +140,21 @@ class DrawingSession:
         self.progress += self.rate * dt
         if self.distance[-1] - self.progress < 1e-9:
             self.progress, self.rate = self.distance[-1], 0.0
-        return (self.reference - before) / dt
+        return (self.pose - before) / dt
 
     def request(self, pose: np.ndarray, dt: float, lookahead_s) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Reference tip twist [3] for the next ``dt``, how far ``pose`` is behind the reference [3], and how the
         twist changes until each lookahead time [L, 3]."""
-        turn = np.arctan2(np.sin(self.angle - pose[2]), np.cos(self.angle - pose[2]))
-        gap = np.r_[self.reference - pose[:2], turn]
+        gap = self.pose - pose
+        gap[2] = np.arctan2(np.sin(gap[2]), np.cos(gap[2]))
+        if np.linalg.norm(gap[:2]) > self.patience:
+            self.rate = 0.0
+            return np.zeros(3), gap, np.zeros((len(lookahead_s), 3))
         velocity = self.advance(dt)
         future, ahead, elapsed = copy.copy(self), [], 0.0
         for time in lookahead_s:
             while elapsed < time - 1e-9:
                 later = future.advance(dt)
                 elapsed += dt
-            ahead.append(np.r_[later - velocity, 0.0])
-        return np.r_[velocity, 0.0], gap, np.array(ahead)
+            ahead.append(later - velocity)
+        return velocity, gap, np.array(ahead)
