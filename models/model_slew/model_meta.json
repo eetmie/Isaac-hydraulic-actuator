@@ -8,7 +8,7 @@
   "u_stride": 3,
   "hist_q_sec": 0.0,
   "hist_qdot_sec": 0.1,
-  "hist_u_sec": 0.6000000000000001,
+  "hist_u_sec": 0.6,
   "include_q": false,
   "time_col": "timestamp",
   "u_cols": [
@@ -42,71 +42,556 @@
     "revolute_carriage"
   ],
   "training": {
-    "data": "complete_dataset (dataset.json sha256 cfeca2199a45ad8c3236e0d898cd710a24f72476147476170276d512d1eadc77), slew recordings: 20260907_183614_slew, 20261221_134025_779459_872133_1_slew, 20261221_151216_859671_881531_1_slew_reach, 20261221_151529_359939_881531_2_slew_reach, 20261221_151709_49981_881531_3_slew_reach, 20261221_151837_789765_881531_4_slew_reach, 20261221_152105_559362_881531_5_slew_reach, 20261221_152327_459659_881531_6_slew_reach, 20261221_152428_600097_881531_7_slew_reach, 20261221_152611_339876_881531_8_slew_reach, 20261221_152659_299228_881531_9_slew_reach, 20261221_152726_979445_881531_10_slew_reach, 20261221_152923_130177_881531_11_slew_reach, 20261221_153047_809335_881531_12_slew_reach, 20261221_153231_979872_881531_13_slew_reach, 20261221_153403_359445_881531_14_slew_reach, 20261221_153603_609337_881531_15_slew_reach, 20261221_153738_509336_881531_16_slew_reach, 20261221_153846_959606_881531_17_slew_reach, 20261221_153946_509549_881531_18_slew_reach, 20261221_154049_240079_881531_19_slew_reach, 20261221_154200_730179_881531_20_slew_reach",
-    "label": "base gyro z (canonical_gyro_dps[:,0,2]), rad/s",
-    "split": "first 90% of each chunk train, last 10% dev (checkpoint selection)",
-    "recipe": "one-step Adam 1e-3 x60 epochs, then rollout fine-tune horizon 1 s, 2000 steps, lr 1e-4, loss velocity MSE + path error; equilibrium calibration of last-layer bias",
     "seed": 3,
-    "selection": "zero rest drift, then lowest 10 s free-run path error on heightmap_tests_complete digging episodes",
-    "results": {
-      "V1": {
-        "hm_path": 0.061901576817035675,
-        "hm_vrmse": 0.04510916396975517,
-        "hm_active_path": 0.09338237345218658,
-        "hm_active_vrmse": 0.05591096356511116,
-        "hm_trans_path": 0.02480720914900303,
-        "hm_trans_vrmse": 0.06522918492555618,
-        "rest": 0.0
+    "split": "prepared recording/collection-group split from split_manifest.json (disjoint train/dev/test groups; no per-chunk temporal tail holdout); dev split drives checkpoint selection",
+    "label": "base gyro z (canonical_gyro_dps[:,0,2]), rad/s",
+    "recipe": "one-step Adam 1e-3 x60 epochs; free-run fine-tune horizon 1 s, 2000 steps, lr 1e-4, loss velocity MSE + path error + rest; equilibrium calibration of last-layer bias; checkpoints evaluated at step 0, every 100 steps, and the final step",
+    "selection_rule": "minimize (float(rest_drift_rad_s > REST_LIMIT), dev_path_rad, rest_drift_rad_s): prefer rest drift within REST_LIMIT (<= 0.001 rad/s), then lowest 10 s dev path error, then lower rest drift",
+    "selection": "minimize (float(rest_drift_rad_s > REST_LIMIT), dev_path_rad, rest_drift_rad_s): prefer rest drift within REST_LIMIT (<= 0.001 rad/s), then lowest 10 s dev path error, then lower rest drift; evaluated at step 0, every 100 fine-tuning steps, and the final step",
+    "dev_path_rad": 0.045584164559841156,
+    "rest_drift_rad_s": 2.884758032450918e-08,
+    "selection_step": 1900,
+    "dataset_sha256": "cfeca2199a45ad8c3236e0d898cd710a24f72476147476170276d512d1eadc77",
+    "split_manifest_sha256": "4178967a6be196a32f5b861ac509368728fb2448a2074ccc5bb8d0c946905d36",
+    "split_chunks": {
+      "train": 22,
+      "dev": 1,
+      "test": 0
+    },
+    "split_rows": {
+      "train": 227256,
+      "dev": 85884,
+      "test": 0
+    },
+    "split_eval_windows": {
+      "train": 832,
+      "dev": 340,
+      "test": 0
+    },
+    "data_summary": {
+      "horizon": {
+        "length": 1000,
+        "stride": 250,
+        "warm": 60,
+        "min_rows": 1001
       },
-      "1": {
-        "hm_path": 0.05252964794635773,
-        "hm_vrmse": 0.03706816956400871,
-        "hm_active_path": 0.07970110327005386,
-        "hm_active_vrmse": 0.04662800207734108,
-        "hm_trans_path": 0.013974787667393684,
-        "hm_trans_vrmse": 0.035408418625593185,
-        "rest": 0.0,
-        "dev_path_rad": 0.037529829889535904
+      "train": {
+        "length": 1000,
+        "stride": 250,
+        "chunks": 22,
+        "rows": 227256,
+        "windows": 832,
+        "recordings": {
+          "20260907_183614_slew": {
+            "rows": 53928,
+            "windows": 209,
+            "chunks": [
+              {
+                "chunk": "20260907_183614_slew_000.npz",
+                "rows": 35113,
+                "windows": 137
+              },
+              {
+                "chunk": "20260907_183614_slew_001.npz",
+                "rows": 18815,
+                "windows": 72
+              }
+            ]
+          },
+          "20261221_151216_859671_881531_1_slew_reach": {
+            "rows": 18389,
+            "windows": 70,
+            "chunks": [
+              {
+                "chunk": "20261221_151216_859671_881531_1_slew_reach_000.npz",
+                "rows": 18389,
+                "windows": 70
+              }
+            ]
+          },
+          "20261221_151529_359939_881531_2_slew_reach": {
+            "rows": 9015,
+            "windows": 33,
+            "chunks": [
+              {
+                "chunk": "20261221_151529_359939_881531_2_slew_reach_000.npz",
+                "rows": 9015,
+                "windows": 33
+              }
+            ]
+          },
+          "20261221_151709_49981_881531_3_slew_reach": {
+            "rows": 8273,
+            "windows": 30,
+            "chunks": [
+              {
+                "chunk": "20261221_151709_49981_881531_3_slew_reach_000.npz",
+                "rows": 8273,
+                "windows": 30
+              }
+            ]
+          },
+          "20261221_151837_789765_881531_4_slew_reach": {
+            "rows": 13727,
+            "windows": 51,
+            "chunks": [
+              {
+                "chunk": "20261221_151837_789765_881531_4_slew_reach_000.npz",
+                "rows": 13727,
+                "windows": 51
+              }
+            ]
+          },
+          "20261221_152105_559362_881531_5_slew_reach": {
+            "rows": 13450,
+            "windows": 50,
+            "chunks": [
+              {
+                "chunk": "20261221_152105_559362_881531_5_slew_reach_000.npz",
+                "rows": 13450,
+                "windows": 50
+              }
+            ]
+          },
+          "20261221_152327_459659_881531_6_slew_reach": {
+            "rows": 5657,
+            "windows": 19,
+            "chunks": [
+              {
+                "chunk": "20261221_152327_459659_881531_6_slew_reach_000.npz",
+                "rows": 5657,
+                "windows": 19
+              }
+            ]
+          },
+          "20261221_152428_600097_881531_7_slew_reach": {
+            "rows": 9770,
+            "windows": 36,
+            "chunks": [
+              {
+                "chunk": "20261221_152428_600097_881531_7_slew_reach_000.npz",
+                "rows": 9770,
+                "windows": 36
+              }
+            ]
+          },
+          "20261221_152611_339876_881531_8_slew_reach": {
+            "rows": 4282,
+            "windows": 14,
+            "chunks": [
+              {
+                "chunk": "20261221_152611_339876_881531_8_slew_reach_000.npz",
+                "rows": 4282,
+                "windows": 14
+              }
+            ]
+          },
+          "20261221_152659_299228_881531_9_slew_reach": {
+            "rows": 2102,
+            "windows": 5,
+            "chunks": [
+              {
+                "chunk": "20261221_152659_299228_881531_9_slew_reach_000.npz",
+                "rows": 2102,
+                "windows": 5
+              }
+            ]
+          },
+          "20261221_152726_979445_881531_10_slew_reach": {
+            "rows": 11225,
+            "windows": 41,
+            "chunks": [
+              {
+                "chunk": "20261221_152726_979445_881531_10_slew_reach_000.npz",
+                "rows": 11225,
+                "windows": 41
+              }
+            ]
+          },
+          "20261221_152923_130177_881531_11_slew_reach": {
+            "rows": 7877,
+            "windows": 28,
+            "chunks": [
+              {
+                "chunk": "20261221_152923_130177_881531_11_slew_reach_000.npz",
+                "rows": 7877,
+                "windows": 28
+              }
+            ]
+          },
+          "20261221_153047_809335_881531_12_slew_reach": {
+            "rows": 9808,
+            "windows": 36,
+            "chunks": [
+              {
+                "chunk": "20261221_153047_809335_881531_12_slew_reach_000.npz",
+                "rows": 9808,
+                "windows": 36
+              }
+            ]
+          },
+          "20261221_153231_979872_881531_13_slew_reach": {
+            "rows": 8649,
+            "windows": 31,
+            "chunks": [
+              {
+                "chunk": "20261221_153231_979872_881531_13_slew_reach_000.npz",
+                "rows": 8649,
+                "windows": 31
+              }
+            ]
+          },
+          "20261221_153403_359445_881531_14_slew_reach": {
+            "rows": 11583,
+            "windows": 43,
+            "chunks": [
+              {
+                "chunk": "20261221_153403_359445_881531_14_slew_reach_000.npz",
+                "rows": 11583,
+                "windows": 43
+              }
+            ]
+          },
+          "20261221_153603_609337_881531_15_slew_reach": {
+            "rows": 9082,
+            "windows": 33,
+            "chunks": [
+              {
+                "chunk": "20261221_153603_609337_881531_15_slew_reach_000.npz",
+                "rows": 9082,
+                "windows": 33
+              }
+            ]
+          },
+          "20261221_153738_509336_881531_16_slew_reach": {
+            "rows": 6473,
+            "windows": 22,
+            "chunks": [
+              {
+                "chunk": "20261221_153738_509336_881531_16_slew_reach_000.npz",
+                "rows": 6473,
+                "windows": 22
+              }
+            ]
+          },
+          "20261221_153846_959606_881531_17_slew_reach": {
+            "rows": 5485,
+            "windows": 18,
+            "chunks": [
+              {
+                "chunk": "20261221_153846_959606_881531_17_slew_reach_000.npz",
+                "rows": 5485,
+                "windows": 18
+              }
+            ]
+          },
+          "20261221_153946_509549_881531_18_slew_reach": {
+            "rows": 5909,
+            "windows": 20,
+            "chunks": [
+              {
+                "chunk": "20261221_153946_509549_881531_18_slew_reach_000.npz",
+                "rows": 5909,
+                "windows": 20
+              }
+            ]
+          },
+          "20261221_154049_240079_881531_19_slew_reach": {
+            "rows": 6473,
+            "windows": 22,
+            "chunks": [
+              {
+                "chunk": "20261221_154049_240079_881531_19_slew_reach_000.npz",
+                "rows": 6473,
+                "windows": 22
+              }
+            ]
+          },
+          "20261221_154200_730179_881531_20_slew_reach": {
+            "rows": 6099,
+            "windows": 21,
+            "chunks": [
+              {
+                "chunk": "20261221_154200_730179_881531_20_slew_reach_000.npz",
+                "rows": 6099,
+                "windows": 21
+              }
+            ]
+          }
+        }
       },
-      "2": {
-        "hm_path": 0.05377652868628502,
-        "hm_vrmse": 0.03730553388595581,
-        "hm_active_path": 0.08183836936950684,
-        "hm_active_vrmse": 0.047039467841386795,
-        "hm_trans_path": 0.011199545115232468,
-        "hm_trans_vrmse": 0.027990004047751427,
-        "rest": 0.0,
-        "dev_path_rad": 0.04323941841721535
+      "train_finetune": {
+        "length": 100,
+        "stride": 7,
+        "chunks": 22,
+        "rows": 227256,
+        "windows": 32160,
+        "recordings": {
+          "20260907_183614_slew": {
+            "rows": 53928,
+            "windows": 7676,
+            "chunks": [
+              {
+                "chunk": "20260907_183614_slew_000.npz",
+                "rows": 35113,
+                "windows": 5002
+              },
+              {
+                "chunk": "20260907_183614_slew_001.npz",
+                "rows": 18815,
+                "windows": 2674
+              }
+            ]
+          },
+          "20261221_151216_859671_881531_1_slew_reach": {
+            "rows": 18389,
+            "windows": 2613,
+            "chunks": [
+              {
+                "chunk": "20261221_151216_859671_881531_1_slew_reach_000.npz",
+                "rows": 18389,
+                "windows": 2613
+              }
+            ]
+          },
+          "20261221_151529_359939_881531_2_slew_reach": {
+            "rows": 9015,
+            "windows": 1274,
+            "chunks": [
+              {
+                "chunk": "20261221_151529_359939_881531_2_slew_reach_000.npz",
+                "rows": 9015,
+                "windows": 1274
+              }
+            ]
+          },
+          "20261221_151709_49981_881531_3_slew_reach": {
+            "rows": 8273,
+            "windows": 1168,
+            "chunks": [
+              {
+                "chunk": "20261221_151709_49981_881531_3_slew_reach_000.npz",
+                "rows": 8273,
+                "windows": 1168
+              }
+            ]
+          },
+          "20261221_151837_789765_881531_4_slew_reach": {
+            "rows": 13727,
+            "windows": 1947,
+            "chunks": [
+              {
+                "chunk": "20261221_151837_789765_881531_4_slew_reach_000.npz",
+                "rows": 13727,
+                "windows": 1947
+              }
+            ]
+          },
+          "20261221_152105_559362_881531_5_slew_reach": {
+            "rows": 13450,
+            "windows": 1908,
+            "chunks": [
+              {
+                "chunk": "20261221_152105_559362_881531_5_slew_reach_000.npz",
+                "rows": 13450,
+                "windows": 1908
+              }
+            ]
+          },
+          "20261221_152327_459659_881531_6_slew_reach": {
+            "rows": 5657,
+            "windows": 794,
+            "chunks": [
+              {
+                "chunk": "20261221_152327_459659_881531_6_slew_reach_000.npz",
+                "rows": 5657,
+                "windows": 794
+              }
+            ]
+          },
+          "20261221_152428_600097_881531_7_slew_reach": {
+            "rows": 9770,
+            "windows": 1382,
+            "chunks": [
+              {
+                "chunk": "20261221_152428_600097_881531_7_slew_reach_000.npz",
+                "rows": 9770,
+                "windows": 1382
+              }
+            ]
+          },
+          "20261221_152611_339876_881531_8_slew_reach": {
+            "rows": 4282,
+            "windows": 598,
+            "chunks": [
+              {
+                "chunk": "20261221_152611_339876_881531_8_slew_reach_000.npz",
+                "rows": 4282,
+                "windows": 598
+              }
+            ]
+          },
+          "20261221_152659_299228_881531_9_slew_reach": {
+            "rows": 2102,
+            "windows": 286,
+            "chunks": [
+              {
+                "chunk": "20261221_152659_299228_881531_9_slew_reach_000.npz",
+                "rows": 2102,
+                "windows": 286
+              }
+            ]
+          },
+          "20261221_152726_979445_881531_10_slew_reach": {
+            "rows": 11225,
+            "windows": 1590,
+            "chunks": [
+              {
+                "chunk": "20261221_152726_979445_881531_10_slew_reach_000.npz",
+                "rows": 11225,
+                "windows": 1590
+              }
+            ]
+          },
+          "20261221_152923_130177_881531_11_slew_reach": {
+            "rows": 7877,
+            "windows": 1111,
+            "chunks": [
+              {
+                "chunk": "20261221_152923_130177_881531_11_slew_reach_000.npz",
+                "rows": 7877,
+                "windows": 1111
+              }
+            ]
+          },
+          "20261221_153047_809335_881531_12_slew_reach": {
+            "rows": 9808,
+            "windows": 1387,
+            "chunks": [
+              {
+                "chunk": "20261221_153047_809335_881531_12_slew_reach_000.npz",
+                "rows": 9808,
+                "windows": 1387
+              }
+            ]
+          },
+          "20261221_153231_979872_881531_13_slew_reach": {
+            "rows": 8649,
+            "windows": 1222,
+            "chunks": [
+              {
+                "chunk": "20261221_153231_979872_881531_13_slew_reach_000.npz",
+                "rows": 8649,
+                "windows": 1222
+              }
+            ]
+          },
+          "20261221_153403_359445_881531_14_slew_reach": {
+            "rows": 11583,
+            "windows": 1641,
+            "chunks": [
+              {
+                "chunk": "20261221_153403_359445_881531_14_slew_reach_000.npz",
+                "rows": 11583,
+                "windows": 1641
+              }
+            ]
+          },
+          "20261221_153603_609337_881531_15_slew_reach": {
+            "rows": 9082,
+            "windows": 1284,
+            "chunks": [
+              {
+                "chunk": "20261221_153603_609337_881531_15_slew_reach_000.npz",
+                "rows": 9082,
+                "windows": 1284
+              }
+            ]
+          },
+          "20261221_153738_509336_881531_16_slew_reach": {
+            "rows": 6473,
+            "windows": 911,
+            "chunks": [
+              {
+                "chunk": "20261221_153738_509336_881531_16_slew_reach_000.npz",
+                "rows": 6473,
+                "windows": 911
+              }
+            ]
+          },
+          "20261221_153846_959606_881531_17_slew_reach": {
+            "rows": 5485,
+            "windows": 770,
+            "chunks": [
+              {
+                "chunk": "20261221_153846_959606_881531_17_slew_reach_000.npz",
+                "rows": 5485,
+                "windows": 770
+              }
+            ]
+          },
+          "20261221_153946_509549_881531_18_slew_reach": {
+            "rows": 5909,
+            "windows": 830,
+            "chunks": [
+              {
+                "chunk": "20261221_153946_509549_881531_18_slew_reach_000.npz",
+                "rows": 5909,
+                "windows": 830
+              }
+            ]
+          },
+          "20261221_154049_240079_881531_19_slew_reach": {
+            "rows": 6473,
+            "windows": 911,
+            "chunks": [
+              {
+                "chunk": "20261221_154049_240079_881531_19_slew_reach_000.npz",
+                "rows": 6473,
+                "windows": 911
+              }
+            ]
+          },
+          "20261221_154200_730179_881531_20_slew_reach": {
+            "rows": 6099,
+            "windows": 857,
+            "chunks": [
+              {
+                "chunk": "20261221_154200_730179_881531_20_slew_reach_000.npz",
+                "rows": 6099,
+                "windows": 857
+              }
+            ]
+          }
+        }
       },
-      "3": {
-        "hm_path": 0.05196734517812729,
-        "hm_vrmse": 0.03674456104636192,
-        "hm_active_path": 0.07846947759389877,
-        "hm_active_vrmse": 0.046197310090065,
-        "hm_trans_path": 0.014500562101602554,
-        "hm_trans_vrmse": 0.035273272544145584,
-        "rest": 0.0,
-        "dev_path_rad": 0.04339924082159996
+      "dev": {
+        "length": 1000,
+        "stride": 250,
+        "chunks": 1,
+        "rows": 85884,
+        "windows": 340,
+        "recordings": {
+          "20261221_134025_779459_872133_1_slew": {
+            "rows": 85884,
+            "windows": 340,
+            "chunks": [
+              {
+                "chunk": "20261221_134025_779459_872133_1_slew_000.npz",
+                "rows": 85884,
+                "windows": 340
+              }
+            ]
+          }
+        }
       },
-      "4": {
-        "hm_path": 0.0664094090461731,
-        "hm_vrmse": 0.04061653092503548,
-        "hm_active_path": 0.0889044851064682,
-        "hm_active_vrmse": 0.04893741384148598,
-        "hm_trans_path": 0.012884117662906647,
-        "hm_trans_vrmse": 0.033174291253089905,
-        "rest": 0.02966,
-        "dev_path_rad": 0.04344002902507782
-      },
-      "5": {
-        "hm_path": 0.053862977772951126,
-        "hm_vrmse": 0.037527114152908325,
-        "hm_active_path": 0.08209878206253052,
-        "hm_active_vrmse": 0.04720481485128403,
-        "hm_trans_path": 0.015029904432594776,
-        "hm_trans_vrmse": 0.03550582379102707,
-        "rest": 0.0,
-        "dev_path_rad": 0.041124820709228516
+      "test": {
+        "length": 1000,
+        "stride": 250,
+        "chunks": 0,
+        "rows": 0,
+        "windows": 0,
+        "recordings": {}
       }
     }
   }

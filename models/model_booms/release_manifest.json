@@ -1,28 +1,17 @@
 {
   "source": "training/train_booms.py",
-  "test_seen": true,
   "dataset_manifest_sha256": "cfeca2199a45ad8c3236e0d898cd710a24f72476147476170276d512d1eadc77",
-  "split_manifest_sha256": "c022e010a9f92131e30b40e112903b5157d7c0d9181243282c83c19dcab06bc2",
+  "split_manifest_sha256": "4a2d855cda7c9d8e135d62684bd0ba567df962a29036d78ae6125d9656b6d090",
   "seed": 731,
-  "baseline": "models/model_booms",
-  "baseline_fingerprint": {
-    "model_meta.json": "bddf3534cd3b2bff8555cd71f3946dc0f81dc9c736e448a7998963df62714141",
-    "mlp_state_dict.pt": "b848cb29a02c0911872d4b55653e655508f2553d7c903db191925975b1adf1f4",
-    "x_mean.npy": "df1a41e1769cc998733419eb2831d2e79335fcc28c168750b0b09abea0f2df64",
-    "x_std.npy": "4d95bf16f8ee48b1099e7d325b3666d78a0a85f29a0b6bc646b3a09a6b14eb0c",
-    "y_mean.npy": "ded21946e0084648263dff79d16a6f766d022d1879afce667a87231671ebafc6",
-    "y_std.npy": "c63c5d0ddda5e0769da06580f1573e236ba622f9a46d697ed404914d600d6981"
-  },
+  "start": "scratch",
   "step": 2500,
-  "label": "actuator",
   "files": {
-    "model_meta.json": "2e6df46f1af905020391e8d8420731b8777cfe3bd9f6d745d4fb37dc64fba56e",
-    "mlp_state_dict.pt": "7b39038fab0814fc5067ae8a51d1e3c5482439d897941e5dacef2abafa8f26d7",
-    "x_mean.npy": "e4b8ac93046a6c01a954c6387d4946c8ce7c1774e744a4cacac24b4a9230def1",
-    "x_std.npy": "6d49742f6ca067f3d3c7a04a415b1099ab378d0464135efa27ab7c5aad26cd3a",
-    "y_mean.npy": "1b2328337ccec7f2b10828402dc308f62be00a7bf428887f5610517938171b79",
-    "y_std.npy": "68f57e43836212b7bdeed901a37adbf8ae9a7ee44b318270290b3d13c4d7e34c",
-    "poses.npy": "8af03dfac133deb2544339cd006aa6774ba0b68dc26176640f6345d19e43e337"
-  },
-  "note": "Trained from scratch on the published dataset plus closed-loop runs of the robot (dataset/live, not published), with pose_noise 0.1. Chosen among several candidates with the help of the test split. The acceptance rule of train_booms.py rejected it for its drift at rest (0.38 against 0.00 degrees in 10 s) and its 30 s end point (13.4 against 11.7 degrees), limits that are estimates. It was released anyway: replaying the valve commands of a held-out 40 mm/s circle of the robot, it is off by 33 % of the edge speed, its predecessor by 110 %."
+    "model_meta.json": "d3943416a5faa8156c48f1f34fa044283b40f3b05c8acbdd047a1e94b5a54e96",
+    "mlp_state_dict.pt": "33dc0a10f96c283d36cc6e3e03c5a1920af16627cc223b8a8e3a6114546d658b",
+    "x_mean.npy": "1a3252e71d0af3b2f92f413b098b3d8a5e9cdd93b64bba915ec357f0ea677d02",
+    "x_std.npy": "f8169adee4d895c79045252c03cb9e327cea7c015b1350cc2c1544f8ef181a60",
+    "y_mean.npy": "e1039cbcac757f6ce402b01b4914faa7852f41d101586d402f90b2e51b9b67f9",
+    "y_std.npy": "1fd433a226fedf0c7f92a4c0124e687c02b32734f21383475880c19df7bbf023",
+    "poses.npy": "9bc643442fa4e81b0e7a018d011eb331bc6f7199174a28dae024b9ce1de2bd52"
+  }
 }

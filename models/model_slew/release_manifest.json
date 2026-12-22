@@ -1,12 +1,12 @@
 {
-  "source": "IsaacTraining/slew_20261221/train_final.py",
+  "source": "training/train_slew.py",
   "test_seen_at_release": false,
   "files": {
-    "model_meta.json": "a98eea4f376112f4a86a95c60f09d8ea689053fed76b177d4a8faed5b381073b",
-    "mlp_state_dict.pt": "8dddc31ca60f3833dffb6ebe438868e990b0a79be82ab66cb105c544a5f70ee0",
-    "x_mean.npy": "03425bc123d504a15c243ef7ba50f50ebbee26604c0ea065b223e7bcf6127903",
-    "x_std.npy": "55934b86c39a12e3cdf30aefe1405828e9e677066c287eae66ec09ddab2ee6d0",
-    "y_mean.npy": "1cd3c1ce7118cbf6ab50fac3ac2a68331d71f7e366b5e6242083ff864c308262",
-    "y_std.npy": "251caaaa695c403b565681901da5182687e7c1e74f1b57acb58e000c0d3ecf29"
+    "mlp_state_dict.pt": "48e156ca3a961d1486b2f36989d4cdefab44af06230a5d75791b4a143a5a4d9f",
+    "model_meta.json": "6a61d79ace141b9f5d6bf0d0f73c09b04104c2b76a36e5bfa934e21e5781c17f",
+    "x_mean.npy": "d643c954517ba2954e6b98eac6170aeb05a10bc1e318bab973f9dcfc114ccd53",
+    "x_std.npy": "c102c9d517bb96a30cf2a0411e5791120c05f475854eed821d0574fdbb402b25",
+    "y_mean.npy": "0986a00dcce9f0fe2eeb285c8efeca9808507453ce67f294068bfc2f354a2bb7",
+    "y_std.npy": "873b51cd0e6fb3e1b5017eac6442711417ce098f41216ab51192f17493dd2973"
   }
 }
