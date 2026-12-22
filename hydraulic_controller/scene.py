@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from .core import DEFAULT_ASSET, HOME, JOINT_NAMES
+from .kinematics import JOINT_NAMES
 
 
-def robot_config(asset: str = str(DEFAULT_ASSET)):
-    """Create the excavator articulation configuration with direct hydraulic actuation."""
+def robot_config(asset: str, start: list[float]):
+    """Excavator articulation starting at joint angles ``start`` [rad], without actuators of its own."""
     from isaaclab.actuators import ImplicitActuatorCfg
     from isaaclab.assets import ArticulationCfg
     from isaaclab.sim import UsdFileCfg
@@ -26,7 +26,7 @@ def robot_config(asset: str = str(DEFAULT_ASSET)):
         ),
         init_state=ArticulationCfg.InitialStateCfg(
             pos=(0.0, 0.0, 0.09),
-            joint_pos=dict(zip(JOINT_NAMES, HOME)),
+            joint_pos=dict(zip(JOINT_NAMES, start)),
             joint_vel={".*": 0.0},
         ),
         actuators={"prescribed": ImplicitActuatorCfg(joint_names_expr=[".*"], stiffness=0.0, damping=0.0)},
@@ -62,41 +62,31 @@ def setup_scene(scene, stage, cfg):
     return robot
 
 
-class HydraulicSceneBridge:
-    """Keep PhysX synchronized to the learned state after each physics step."""
+class SceneBridge:
+    """Hold the simulated robot at the learned state, before and after each physics step."""
 
-    def __init__(self, sim, robot, plant):
+    def __init__(self, robot, state: dict):
         from isaaclab_physx.physics.physx_manager import IsaacEvents, PhysxManager
 
-        self.sim, self.robot, self.plant = sim, robot, plant
+        self.robot, self.state = robot, state
         self.ids, names = robot.find_joints(JOINT_NAMES, preserve_order=True)
         if names != JOINT_NAMES:
             raise ValueError("USD/model joint channel order mismatch")
         self.position = robot.data.default_joint_pos.torch.clone()
         self.velocity = torch.zeros_like(self.position)
-        self.post_steps = 0
         robot.write_joint_stiffness_to_sim_index(stiffness=0.0)
         robot.write_joint_damping_to_sim_index(damping=0.0)
         self.handle = PhysxManager.register_callback(
-            self._post_step,
-            IsaacEvents.POST_PHYSICS_STEP,
-            name="hydraulic_authoritative_state",
+            lambda dt: self.sync(), IsaacEvents.POST_PHYSICS_STEP, name="hydraulic_authoritative_state"
         )
         self.sync()
 
     def sync(self) -> None:
-        """Write authoritative q [rad] and velocity [rad/s], holding unused DOFs fixed."""
-        self.position[:, self.ids] = self.plant.q
-        self.velocity[:, self.ids] = self.plant.v
+        self.position[:, self.ids], self.velocity[:, self.ids] = self.state["q"], self.state["v"]
         self.robot.write_joint_position_to_sim_index(position=self.position)
         self.robot.write_joint_velocity_to_sim_index(velocity=self.velocity)
 
-    def _post_step(self, dt):
-        self.sync()
-        self.post_steps += 1
-
     def close(self) -> None:
-        """Remove only this bridge's callback before closing the simulator."""
         self.handle.deregister()
 
 
