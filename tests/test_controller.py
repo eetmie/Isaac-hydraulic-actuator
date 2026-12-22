@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -140,6 +141,28 @@ def test_invalid_disturbances_are_rejected():
     for bad in ({"valve_gain": -0.1}, {"gyro_noise": float("nan")}, {"valve_delay_s": 0.5}):
         with pytest.raises(ValueError):
             Disturbances(**bad)
+
+
+def test_soil_resists_only_the_direction_that_was_pushed(plant):
+    """Digging machines lag behind the prediction of the network, but always come free the other way."""
+    torch.manual_seed(0)
+    n = 512
+    q = plant.covered_poses(0.3)[:1].repeat(n, 1)
+    s = plant.reset(q, dataclasses.replace(NOMINAL, contact=1.0))
+    free = plant.reset(q, NOMINAL)
+    assert "soil" not in free
+    u = torch.zeros(n, 3, device=plant.device)
+    u[:, 1] = 0.6
+    for _ in range(60):
+        s, free = plant.tick(s, u), plant.tick(free, u)
+    kept = (s["q"] - q)[:, 1] / (free["q"] - q)[:, 1]
+    assert 0.5 < kept.mean() < 0.95 and kept.min() < 0.6 and kept.max() <= 1.001
+    s = s | {"soil": torch.zeros_like(s["soil"]), "soil_goal": torch.zeros_like(s["soil"])}
+    s |= {"soil_side": s["v_model"][:, :3].sign(), "soil_left": torch.full_like(s["soil_left"], 9.0)}
+    held = plant.tick(s, u)
+    assert (held["v"][:, 1].abs() < 1e-6).all()
+    s = held | {"soil_side": -held["soil_side"]}
+    assert (plant.tick(s, u)["v"][:, 1].abs() > 0.01).all()
 
 
 # ---- Environment ----------------------------------------------------------------------------------------------------

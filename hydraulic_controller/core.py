@@ -52,6 +52,9 @@ class Disturbances:
     gyro_noise: float = 0.002  # white, per link [rad/s]
     gyro_bias: float = 0.003  # +/- per link [rad/s]
     angle_bias: float = 0.01  # +/- per joint [rad]
+    # Share of machines that dig. Soil slows or holds joints for a while, only in the direction they push. Sized after
+    # digging with the real machine: how much slower it moved than the network predicts, and for how long.
+    contact: float = 0.0
 
     def __post_init__(self):
         if any(not math.isfinite(value) or value < 0 for value in vars(self).values()):
@@ -105,7 +108,7 @@ class HydraulicPlant:
         def delay(seconds):
             return torch.randint(round(seconds / DT) + 1, (n,), device=device)
 
-        return {
+        state = {
             "q": q.clone(),
             "v": torch.zeros_like(q),
             "v_model": torch.zeros_like(q),
@@ -127,6 +130,32 @@ class HydraulicPlant:
             "angle_bias": spread(disturb.angle_bias, 4),
             "failed": torch.zeros(n, dtype=torch.bool, device=device),
         }
+        if disturb.contact:
+            state |= {
+                "digs": torch.rand(n, 1, device=device) < disturb.contact,
+                "soil": torch.ones(n, 3, device=device),  # share of its free speed a joint keeps
+                "soil_goal": torch.ones(n, 3, device=device),
+                "soil_side": torch.zeros(n, 3, device=device),  # direction the soil resists
+                "soil_left": 2 * torch.rand(n, 1, device=device),  # until the next change [s]
+            }
+        return state
+
+    def _dig(self, s: dict[str, torch.Tensor], v: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Soil that slows (2 of 5 phases), holds (1 of 10) or only loads the joints, changing at random times."""
+        n, device = len(v), v.device
+        kind, level = torch.rand(n, 1, device=device), torch.rand(n, 3, device=device)
+        goal = torch.where(
+            kind < 0.1, 0.3 * level, torch.where(kind < 0.5, 0.3 + 0.7 * level, 0.7 + 0.3 * level)
+        )
+        seconds = (0.5 * torch.randn(n, 1, device=device).exp()).clamp(0.1, 8.0)
+        new = s["soil_left"] <= 0
+        goal = torch.where(new, torch.where(s["digs"], goal, 1.0), s["soil_goal"])
+        return {
+            "soil": s["soil"] + (goal - s["soil"]) * DT / 0.05,
+            "soil_goal": goal,
+            "soil_side": torch.where(new, v[:, :3].detach().sign(), s["soil_side"]),
+            "soil_left": torch.where(new, seconds, s["soil_left"]) - DT,
+        }
 
     def tick(self, s: dict[str, torch.Tensor], u: torch.Tensor) -> dict[str, torch.Tensor]:
         """Advance 0.01 s with valve commands u [N, 3]. ``failed`` latches end stops and non-finite predictions."""
@@ -143,10 +172,15 @@ class HydraulicPlant:
         moving = (v_model[:, :3].abs() / (0.05 * self.full_speed)).clamp_max(1)
         kicks = s["kick_size"] * self.full_speed * moving * kick
         v_model = v_model + torch.nn.functional.pad(kicks, (0, 1))
-        free = s["q"] + DT * v_model * s["joint_speed"]
+        speed = s["joint_speed"]
+        if "soil" in s:
+            s = s | self._dig(s, v_model)
+            slowed = torch.where(v_model[:, :3].detach().sign() == s["soil_side"], s["soil"], 1.0)
+            speed = speed * torch.nn.functional.pad(slowed, (0, 1), value=1.0)
+        free = s["q"] + DT * v_model * speed
         q = torch.minimum(torch.maximum(free, self.kin.limits[:, 0]), self.kin.limits[:, 1])
         v_model = torch.where(q == free, v_model, 0.0)
-        v = v_model * s["joint_speed"]
+        v = v_model * speed
         # One gyro per link: the errors of neighbouring joints are correlated.
         link = s["gyro_bias"] + s["gyro_noise"] * torch.randn_like(v)
         error = torch.cat((link[:, 1:] - link[:, :-1], link[:, :1]), dim=1)
