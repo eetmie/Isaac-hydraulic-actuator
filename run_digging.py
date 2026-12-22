@@ -123,6 +123,7 @@ class Window:
         from newton.viewer import ViewerGL
 
         self.digging, self.implot, self.skip = digging, implot, False
+        self.cut = False  # hide the near half of the soil
         self.pace = 1.0  # simulated over real time
         history = round(self.HISTORY_S / self.LOG_S)
         self.viewer = ViewerGL(width=1600, height=900, headless=headless, plot_history_size=history)
@@ -145,9 +146,12 @@ class Window:
         digging, viewer = self.digging, self.viewer
         viewer.begin_frame(digging.step * DT)
         viewer.log_state(digging.box.state)
-        viewer.log_points(
-            "/soil", digging.box.state.particle_q, digging.box.model.particle_radius, digging.box.colors
-        )
+        points, radii = digging.box.state.particle_q, digging.box.model.particle_radius
+        if self.cut:  # shrink the half towards the camera to nothing
+            wp = digging.box.wp
+            near = wp.to_torch(points)[:, 1] > 0
+            radii = wp.from_torch(wp.to_torch(radii).masked_fill(near, 0.0))
+        viewer.log_points("/soil", points, radii, digging.box.colors)
         if digging.trace and digging.step % round(self.LOG_S / DT) < round(SOIL_DT / DT):
             new = len(digging.trace) == 1
             viewer.log_scalar("path error [mm]", 1000 * digging.trace[-1][3], clear=new)
@@ -211,6 +215,7 @@ class Window:
         imgui.text(f"hard lumps {soil.lumps}")
         if imgui.button("Next scoop"):
             self.skip = True
+        _, self.cut = imgui.checkbox("Cut view", self.cut)
         moved, speed = imgui.slider_float("mm/s", 1000 * digging.speed, 20.0, 60.0, "%.0f")
         if moved:
             digging.speed = digging.session.speed = speed / 1000
