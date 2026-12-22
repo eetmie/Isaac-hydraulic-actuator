@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from hydraulic_controller.pid import BatchedPID, robot_joint_command
+from hydraulic_controller_v1.pid import BatchedPID, robot_joint_command
 
 ROOT = Path(__file__).resolve().parents[1]
 ROBOT_PID = Path(os.environ.get("KAIVURIPROKKIS", ROOT.parent / "kaivuriprokkis")) / "modules/pid.py"
@@ -115,7 +115,7 @@ def test_float32_gpu_layout_runs_independent_gain_sets():
 
 
 def test_trapezoid_reaches_the_distance_without_exceeding_speed_or_accel():
-    from hydraulic_controller.tasks import trapezoid
+    from hydraulic_controller_v1.tasks import trapezoid
 
     t = torch.arange(0, 400) * 0.01
     for distance, speed in ((0.10, 0.07), (0.01, 0.07)):  # trapezoidal, then triangular
@@ -127,9 +127,9 @@ def test_trapezoid_reaches_the_distance_without_exceeding_speed_or_accel():
 
 
 def test_dls_step_iterates_onto_the_target():
-    from hydraulic_controller.core import DEFAULT_ASSET, HOME
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.tasks import dls_step
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, HOME
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.tasks import dls_step
 
     kin = ExcavatorKinematics(DEFAULT_ASSET, "cpu")
     q = torch.tensor([HOME])
@@ -141,10 +141,10 @@ def test_dls_step_iterates_onto_the_target():
 
 def test_replay_with_zero_gains_leaves_the_machine_at_rest():
     """With the PID silenced the valves stay neutral and the steady model must not drift."""
-    from hydraulic_controller.closed_loop import metrics, run_single
-    from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL, HOME
-    from hydraulic_controller.pid import JointPIDController, PidGains
-    from hydraulic_controller.tasks import TaskConfig
+    from hydraulic_controller_v1.closed_loop import metrics, run_single
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL, HOME
+    from hydraulic_controller_v1.pid import JointPIDController, PidGains
+    from hydraulic_controller_v1.tasks import TaskConfig
 
     if not DEFAULT_MODEL.exists():
         pytest.skip("Actuator model artifact is not installed")
@@ -158,9 +158,9 @@ def test_replay_with_zero_gains_leaves_the_machine_at_rest():
 
 
 def test_circle_reference_stays_on_the_circle_closes_and_turns_the_right_way():
-    from hydraulic_controller.core import DEFAULT_ASSET, HOME
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.tasks import Scenario, TaskConfig, reference
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, HOME
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.tasks import Scenario, TaskConfig, reference
 
     cfg = TaskConfig(families=("tip_circle",), duration_s=20.0)
     scenarios = [Scenario("tip_circle", sense, 0.02, "nominal") for sense in ("ccw", "cw")]

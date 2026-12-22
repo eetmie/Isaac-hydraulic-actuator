@@ -7,8 +7,8 @@ import math
 import pytest
 import torch
 
-from hydraulic_controller.speed_audit import line_duration, motion_metrics, write_speed_report
-from hydraulic_controller.tasks import trapezoid
+from hydraulic_controller_v1.speed_audit import line_duration, motion_metrics, write_speed_report
+from hydraulic_controller_v1.tasks import trapezoid
 
 
 def test_every_reference_finishes_before_the_tail_window():

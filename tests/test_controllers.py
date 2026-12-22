@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from hydraulic_controller.closed_loop import rollout
-from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL, HydraulicPlant, wrap_angle
-from hydraulic_controller.tasks import TaskConfig, prepare
+from hydraulic_controller_v1.closed_loop import rollout
+from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL, HydraulicPlant, wrap_angle
+from hydraulic_controller_v1.tasks import TaskConfig, prepare
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT = ROOT / "models/controller_pivot/model_3499.pt"
@@ -28,7 +28,7 @@ def tip_task(model=DEFAULT_MODEL, asset=DEFAULT_ASSET, **overrides):
 @needs_checkpoint
 def test_policy_controller_matches_the_plant_observation_loop():
     """Measured-history observations reproduce ``plant.observe``, so valves match the benchmark loop tick for tick."""
-    from hydraulic_controller.policy import ControllerPolicy, PolicyController
+    from hydraulic_controller_v1.policy import ControllerPolicy, PolicyController
 
     policy = ControllerPolicy(CHECKPOINT, DEVICE)
     prep = tip_task(model=policy.model_path, asset=policy.asset_path)
@@ -65,7 +65,7 @@ def test_policy_controller_matches_the_plant_observation_loop():
 
 @needs_checkpoint
 def test_policy_controller_refuses_joint_tasks():
-    from hydraulic_controller.policy import ControllerPolicy, PolicyController
+    from hydraulic_controller_v1.policy import ControllerPolicy, PolicyController
 
     cfg = TaskConfig(
         families=("joint_step",), plants=("nominal",), step_deg=(3.0,), duration_s=0.5, tail_s=0.1
@@ -78,8 +78,8 @@ def test_policy_controller_refuses_joint_tasks():
 @pytest.mark.skipif(not DEFAULT_MODEL.exists(), reason="Actuator model artifact is not installed")
 def test_mpc_model_seeded_from_measurements_predicts_the_plant_exactly():
     """With the nominal network, the MPC's first prediction from the measured history is the plant's next step."""
-    from hydraulic_controller.closed_loop import TaskBatch
-    from hydraulic_controller.mpc import MPPIConfig, MPPIController
+    from hydraulic_controller_v1.closed_loop import TaskBatch
+    from hydraulic_controller_v1.mpc import MPPIConfig, MPPIController
 
     prep = tip_task()
     n = len(prep.scenarios)
@@ -104,8 +104,8 @@ def test_mpc_model_seeded_from_measurements_predicts_the_plant_exactly():
 
 @pytest.mark.skipif(not DEFAULT_MODEL.exists(), reason="Actuator model artifact is not installed")
 def test_mpc_deadband_map_is_odd_continuous_and_starts_at_the_edge():
-    from hydraulic_controller.closed_loop import TaskBatch
-    from hydraulic_controller.mpc import MPPIController
+    from hydraulic_controller_v1.closed_loop import TaskBatch
+    from hydraulic_controller_v1.mpc import MPPIController
 
     prep = tip_task()
     n = len(prep.scenarios)
@@ -129,7 +129,7 @@ def test_mpc_deadband_map_is_odd_continuous_and_starts_at_the_edge():
     not (torch.cuda.is_available() and DEFAULT_MODEL.exists()), reason="needs CUDA and the plant"
 )
 def test_mpc_cuda_graph_replays_exactly_what_eager_computes():
-    from hydraulic_controller.mpc import MPPIConfig, MPPIController
+    from hydraulic_controller_v1.mpc import MPPIConfig, MPPIController
 
     prep = tip_task(duration_s=1.5)
     _, eager = rollout(prep, MPPIController(DEFAULT_MODEL, MPPIConfig(cuda_graph=False)), record=True)

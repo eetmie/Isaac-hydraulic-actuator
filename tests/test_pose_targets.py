@@ -5,10 +5,10 @@ import math
 import pytest
 import torch
 
-from hydraulic_controller.closed_loop import TaskBatch
-from hydraulic_controller.core import DEFAULT_MODEL, HOME, ControllerSettings
-from hydraulic_controller.kinematics import ExcavatorKinematics
-from hydraulic_controller.policy import ControllerPolicy, PolicyController
+from hydraulic_controller_v1.closed_loop import TaskBatch
+from hydraulic_controller_v1.core import DEFAULT_MODEL, HOME, ControllerSettings
+from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+from hydraulic_controller_v1.policy import ControllerPolicy, PolicyController
 
 
 def test_tip_to_pivot_twist_matches_both_jacobians():

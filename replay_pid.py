@@ -35,10 +35,10 @@ def parse_gains(values: list[str]) -> dict[str, tuple[float, float, float]]:
 def main(argv=None) -> int:
     from dataclasses import asdict
 
-    from hydraulic_controller.closed_loop import metrics, plot_report, run_single, write_report
-    from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL
-    from hydraulic_controller.pid import JointPIDController, load_robot_gains
-    from hydraulic_controller.tasks import PID_JOINTS, TaskConfig
+    from hydraulic_controller_v1.closed_loop import metrics, plot_report, run_single, write_report
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL
+    from hydraulic_controller_v1.pid import JointPIDController, load_robot_gains
+    from hydraulic_controller_v1.tasks import PID_JOINTS, TaskConfig
 
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hydraulic_controller.sensors import MOUNT_PITCH, ROLES, SENSOR_CONTRACT, aligned_rates
+from hydraulic_controller_v1.sensors import MOUNT_PITCH, ROLES, SENSOR_CONTRACT, aligned_rates
 from training import drive_logs
 
 HZ = 2.0  # test motion frequency [Hz]

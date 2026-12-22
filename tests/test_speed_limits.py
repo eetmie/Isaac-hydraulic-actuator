@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL, HOME, HydraulicPlant
-from hydraulic_controller.kinematics import ExcavatorKinematics
-from hydraulic_controller.speed_limits import (
+from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL, HOME, HydraulicPlant
+from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+from hydraulic_controller_v1.speed_limits import (
     SpeedMapConfig,
     achievable_tip_speeds,
     curve_summary,

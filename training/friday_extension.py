@@ -30,7 +30,7 @@ def matched_iterations(available_seconds, rates, pilot_steps):
 
 def controller_command(plan, best, name, directory, resume, overrides, iterations, seconds=None):
     command = [
-        ROOT / "train_controller.py",
+        ROOT / "train_controller_v1.py",
         "--model",
         best,
         "--run_name",
@@ -215,7 +215,7 @@ def main():
                 Path(__file__),
                 ROOT / "training/overnight.py",
                 ROOT / "compare_controllers.py",
-                ROOT / "hydraulic_controller/observations.py",
+                ROOT / "hydraulic_controller_v1/observations.py",
             ]:
                 shutil.copy2(path, source / path.name)
             (out / "source.patch").write_bytes(

@@ -7,13 +7,13 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from hydraulic_controller.benchmark import _Rollout
-from hydraulic_controller.bundle import export_bundle, export_native_bundle
-from hydraulic_controller.core import HOME, HydraulicPlant, sha256
-from hydraulic_controller.kinematics import ExcavatorKinematics
-from hydraulic_controller.policy import ControllerPolicy
-from run_controller import resolve_checkpoint
-from train_controller import tracking_point
+from hydraulic_controller_v1.benchmark import _Rollout
+from hydraulic_controller_v1.bundle import export_bundle, export_native_bundle
+from hydraulic_controller_v1.core import HOME, HydraulicPlant, sha256
+from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+from hydraulic_controller_v1.policy import ControllerPolicy
+from run_controller_v1 import resolve_checkpoint
+from train_controller_v1 import tracking_point
 
 
 @pytest.fixture(scope="module")

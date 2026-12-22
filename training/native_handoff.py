@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from hydraulic_controller.sensors import SENSOR_CONTRACT, policy_joint_offset
+from hydraulic_controller_v1.sensors import SENSOR_CONTRACT, policy_joint_offset
 from training.overnight import write_json
 
 FILES = (

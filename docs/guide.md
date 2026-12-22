@@ -15,7 +15,7 @@ Torch on the GPU with no simulator (~75k steps/s with 4096 environments; a
 1,500-iteration run takes about half an hour). From the Isaac Lab root:
 
 ```bash
-uv run python scripts/Isaac-hydraulic-actuator/train_controller.py --actuator-run scripts/Isaac-hydraulic-actuator/runs/actuator --run_name my_run
+uv run python scripts/Isaac-hydraulic-actuator/train_controller_v1.py --actuator-run scripts/Isaac-hydraulic-actuator/runs/actuator --run_name my_run
 ```
 
 Design choices, and the measurement behind each:
@@ -55,16 +55,16 @@ They need RSL-RL,
 which the Isaac Lab environment already includes. From the Isaac Lab root:
 
 ```bash
-uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode draw
-uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode circle --speed-mm-s 40
-uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode gamepad --speed-mm-s 60
+uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller_v1.py --mode draw
+uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller_v1.py --mode circle --speed-mm-s 40
+uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller_v1.py --mode gamepad --speed-mm-s 60
 ```
 
 If this repository is outside Isaac Lab, select the Isaac Lab uv project explicitly.
 From this repository's directory in PowerShell (replace `$HOME/IsaacLab` if needed):
 
 ```powershell
-uv run --project "$HOME/IsaacLab" --extra isaacsim python .\run_controller.py --mode draw --viz kit
+uv run --project "$HOME/IsaacLab" --extra isaacsim python .\run_controller_v1.py --mode draw --viz kit
 ```
 
 Use `--mode circle` for an automatic trajectory or `--mode gamepad` for stick
@@ -82,7 +82,7 @@ circles and lines, under nominal and perturbed valves. Results go to CSV/JSON
 and a figure under `runs/`:
 
 ```bash
-uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode benchmark --viz none
+uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller_v1.py --mode benchmark --viz none
 ```
 
 Draw mode holds the starting bucket angle, so only part of the drawing box is
@@ -170,7 +170,7 @@ uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/export_robot_bun
     --source_profile ../kaivuriprokkis/configuration_files/profiles/jetson --robot jetson_bucket \
     --out ../kaivuriprokkis/configuration_files/profiles/jetson_bucket
 uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/export_robot_bundle.py export \
-    --checkpoint models/controller/model_1798.pt --robot jetson_bucket \
+    --checkpoint models/controller_v1/model_1798.pt --robot jetson_bucket \
     --out ../kaivuriprokkis/learned_control/bundles/controller_bucket
 ```
 
@@ -183,7 +183,7 @@ Real-robot sessions are kept under `drive_logs/`.
 
 `models/controller_pivot` is the default pivot policy, trained across the selected
 weekend actuator and the historical actuator; `models/actuator_pivot` pins its
-primary plant. `models/actuator` and `models/controller` retain the historical
+primary plant. `models/actuator` and `models/controller_v1` retain the historical
 actuator and tip-policy baselines, and `models/slew` is an independent slew
 network. Historical policies require their original hash-pinned USD; a changed
 asset is rejected. The historical actuator has **not** been retrained on the
@@ -264,7 +264,7 @@ cd scripts/Isaac-hydraulic-actuator
 uv run --project ../.. python -m training.prepare --out runs/actuator
 uv run --project ../.. python -m training.actuator train --out runs/actuator --scratch
 uv run --project ../.. python -m training.actuator evaluate --out runs/actuator --split development
-uv run --project ../.. python train_controller.py --actuator-run runs/actuator --run_name controller --set gyro_observations=true
+uv run --project ../.. python train_controller_v1.py --actuator-run runs/actuator --run_name controller --set gyro_observations=true
 ```
 
 Preparation validates hashes and keeps each collection group in one split. The
@@ -285,9 +285,9 @@ PPO's `--actuator-run` reads that selection and verifies the selected model's
 fingerprint before training. Its saved contract records the actuator, current
 USD, sensor layout and MLP dataset/split provenance. It uses the selected model,
 which can be the baseline if the candidate fails acceptance. For an explicit
-artifact instead, use `train_controller.py --model PATH`.
-PPO checkpoints are saved under `logs/rsl_rl/hydraulic_controller/<time>_<run>/`.
-Pass a resulting `model_<iteration>.pt` to `run_controller.py --checkpoint` for
+artifact instead, use `train_controller_v1.py --model PATH`.
+PPO checkpoints are saved under `logs/rsl_rl/hydraulic_controller_v1/<time>_<run>/`.
+Pass a resulting `model_<iteration>.pt` to `run_controller_v1.py --checkpoint` for
 playback. Training a new model does not overwrite the packaged baselines.
 
 The corpus is already processed. To check or rerun fusion from canonical raw IMUs:
@@ -301,4 +301,3 @@ The tool needs a host C compiler. See the audit for input units and the limits o
 replaying 200 Hz recordings from the 416 Hz firmware. Raw inputs, recording
 provenance, corpus validation and checksums stay with the dataset. Dataset files,
 run outputs and retired release archives are local and ignored by Git.
-

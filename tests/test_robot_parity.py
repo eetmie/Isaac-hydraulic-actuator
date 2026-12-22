@@ -15,13 +15,13 @@ import numpy as np
 import pytest
 import torch
 
-from hydraulic_controller import sensors as training_sensors
-from hydraulic_controller.core import DEFAULT_MODEL, HOME, ControllerSettings
-from hydraulic_controller.kinematics import CommandGovernor, ExcavatorKinematics
-from hydraulic_controller.observations import MeasuredHistory
-from hydraulic_controller.pid import JointPIDController, PidGains
-from hydraulic_controller.robot_geometry import RobotKinematics, policy_twist, profile_from_usd
-from hydraulic_controller.tasks import Scenario, TaskConfig, reference
+from hydraulic_controller_v1 import sensors as training_sensors
+from hydraulic_controller_v1.core import DEFAULT_MODEL, HOME, ControllerSettings
+from hydraulic_controller_v1.kinematics import CommandGovernor, ExcavatorKinematics
+from hydraulic_controller_v1.observations import MeasuredHistory
+from hydraulic_controller_v1.pid import JointPIDController, PidGains
+from hydraulic_controller_v1.robot_geometry import RobotKinematics, policy_twist, profile_from_usd
+from hydraulic_controller_v1.tasks import Scenario, TaskConfig, reference
 
 ROBOT_REPO = Path(__file__).resolve().parents[2] / "kaivuriprokkis"
 if not (ROBOT_REPO / "learned_control").is_dir():
@@ -220,7 +220,7 @@ def test_export_is_verified_and_pinned_by_the_robot_loader(tmp_path, geometry):
             "settings": asdict(ControllerSettings()),
         },
     )
-    from hydraulic_controller.bundle import export_bundle
+    from hydraulic_controller_v1.bundle import export_bundle
 
     directory = export_bundle(policy, tmp_path / "bundle", tmp_path)
     bundle = PolicyBundle(directory)

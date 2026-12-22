@@ -23,7 +23,7 @@ ROS bags are the canonical recording artifact. Preserve synchronized sensor, mot
 | `soil2d.Soil` | Batched 2D MPM, `step(pose, twist)`, reaction wrench | Can supply a simulated load proxy; force magnitude is not yet calibrated |
 | Pivot controller | 20 Hz actor, 100 Hz sensor history; currently no force input | It can initially react to changed measured motion without an input-schema change; retraining/randomization must subsequently expose it to loaded dynamics |
 
-Sources: [plant implementation](../hydraulic_controller/core.py), [actuator metadata](../models/actuator_pivot/model_meta.json), [soil interface](../soil2d/solver.py).
+Sources: [plant implementation](../hydraulic_controller_v1/core.py), [actuator metadata](../models/actuator_pivot/model_meta.json), [soil interface](../soil2d/solver.py).
 
 ## Stage 1: controllable load response, before fitting data
 
@@ -56,7 +56,7 @@ v_next = v0 + load_strength * delta
 
 The subtraction anchors the residual to zero when the entire load state/history is zero. Keep limits on final velocity and change per tick; test the stop behavior explicitly. Train on the same discrete 10 ms transition used at runtime, not an uncalibrated acceleration equation. Start by correcting only the arm channels. Add a bounded carriage-pitch correction only if loaded rocking errors matter in held-out recordings; the current fourth output already contains learned rocking, so a second mechanical rocking model could double-count it.
 
-**Important recurrence change:** `HydraulicPlant.speed_scale` currently retains an unscaled `_v_model` history for its intended speed-randomization semantics. A learned load correction must use the corrected physical velocity as its subsequent input when trained from measured loaded histories. Do not merely change `speed_scale` every tick while leaving an imaginary unloaded velocity hidden in the model. Keep load adaptation and existing domain perturbation semantics separate, and use `MeasuredHistory` for controller observations. [Current history handling](../hydraulic_controller/core.py).
+**Important recurrence change:** `HydraulicPlant.speed_scale` currently retains an unscaled `_v_model` history for its intended speed-randomization semantics. A learned load correction must use the corrected physical velocity as its subsequent input when trained from measured loaded histories. Do not merely change `speed_scale` every tick while leaving an imaginary unloaded velocity hidden in the model. Keep load adaptation and existing domain perturbation semantics separate, and use `MeasuredHistory` for controller observations. [Current history handling](../hydraulic_controller_v1/core.py).
 
 Fit one-step prediction first, then short rollout losses (e.g. 0.1, 0.5 and 1 s) with real startup histories. Evaluate complete open-loop digging strokes; a small one-step residual error can still drift badly over seconds. Version the combined model and load feature normalization independently of the original released weights.
 
@@ -80,7 +80,7 @@ The residual is a **simulation plant component** and does not need to run on the
 2. Express force in the same arm plane/frame as the Jacobian. For nonzero slew, rotate world force/terrain into that plane; the current planar controller assumes fixed slew. Start validation at fixed heading.
 3. Convert moment sign: `My_at_origin = -torque_ccw`.
 4. If the Jacobian refers to point `p` (tip or pivot) instead of soil origin `o`, shift moment: `M_p = M_o + (o-p) cross F`. Its Y component is `My_p = -torque_ccw + (oz-pz)*Fx - (ox-px)*Fz`.
-5. Compute `tau = J_p.T @ [Fx, Fz, My_p]`. The returned four-column Jacobian includes carriage pitch. Use the first three loads for the initial arm correction; retain the fourth for diagnostics and later rocking work. [Jacobian convention](../hydraulic_controller/kinematics.py).
+5. Compute `tau = J_p.T @ [Fx, Fz, My_p]`. The returned four-column Jacobian includes carriage pitch. Use the first three loads for the initial arm correction; retain the fourth for diagnostics and later rocking work. [Jacobian convention](../hydraulic_controller_v1/kinematics.py).
 
 Verify with independent virtual-work checks: `tau dot qdot` equals `wrench dot tip_twist`; shifting the reference point leaves joint loads unchanged; a known downward payload gives the expected gravitational moment. Include pure force, pure torque and nonzero bucket offsets. Do not feed torque about the soil origin directly to the tip Jacobian.
 

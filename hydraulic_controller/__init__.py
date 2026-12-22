@@ -1,15 +1,11 @@
-"""Learned-hydraulics pivot-velocity control; importing this package does not start Isaac.
+"""Learned-hydraulics bucket velocity control; importing this package does not start Isaac.
 
-Modules:
-
-- ``core``: batched actuator-model plant, observations and the checkpoint contract.
-- ``kinematics``: USD-derived planar kinematics, collision checks and the command governor.
-- ``env``: RSL-RL vectorized training environment (no simulator).
-- ``policy``: checkpoint loading for inference.
-- ``benchmark``: held-command and trajectory evaluation.
-- ``trajectory``, ``draw_ui``, ``gamepad``, ``scene``: interactive playback in Isaac Sim.
+- ``core``: the learned machine, its disturbances and the policy observations.
+- ``kinematics``: planar kinematics read from the USD, collision table and the command governor.
+- ``env``: training environment (no simulator).
+- ``gradient``: trains the policy by differentiating the reward through the learned machine.
+- ``policy``: checkpoint loading and the run-time loop; also the robot's PID as a baseline.
+- ``benchmark``: constant-speed circles.
+- ``sensors``: IMU conventions shared with the robot.
+- ``trajectory``, ``draw_ui``, ``scene``: the drawing demo in Isaac Sim.
 """
-
-from pathlib import Path
-
-DEFAULT_CHECKPOINT = Path(__file__).resolve().parents[1] / "models/controller_pivot/model_3499.pt"

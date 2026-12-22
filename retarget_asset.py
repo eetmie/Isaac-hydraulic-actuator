@@ -2,7 +2,7 @@
 
 The robot profile (kaivuriprokkis ``configuration_files/profiles/<robot>/control_config.yaml``) gives pin-to-pin
 link vectors and the bucket pivot -> tool tip vector in its own IMU calibration. Training angles use the
-fixed sensor contract (``hydraulic_controller.sensors``), so the profile is evaluated at
+fixed sensor contract (``hydraulic_controller_v1.sensors``), so the profile is evaluated at
 ``q_robot = q_training - policy_joint_offset``. For each link the joint position in its parent body is moved
 so that, at every joint angle, the USD pivots and ``ee_tip`` equal the profile's. The link's visual and collider
 meshes are rotated and stretched along the pin line to follow (about the link's own pivot), and the
@@ -39,8 +39,8 @@ def chain_points(kin, q: torch.Tensor) -> torch.Tensor:
 
 def profile_points(profile: dict, kin, q_training: torch.Tensor) -> torch.Tensor:
     """The profile's pivots and tip at training-calibration angles, in the profile's frame [m]."""
-    from hydraulic_controller.robot_geometry import RobotKinematics
-    from hydraulic_controller.sensors import policy_joint_offset
+    from hydraulic_controller_v1.robot_geometry import RobotKinematics
+    from hydraulic_controller_v1.sensors import policy_joint_offset
 
     robot = RobotKinematics(profile, kin)
     offset = torch.tensor(policy_joint_offset(profile["imu"]), device=q_training.device)
@@ -63,8 +63,8 @@ def stretch(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 def retarget(source: Path, profile: dict, out: Path) -> dict:
     from pxr import Gf, Usd, UsdGeom
 
-    from hydraulic_controller.core import HOME
-    from hydraulic_controller.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.core import HOME
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
 
     stage = Usd.Stage.Open(str(source))
     zero, home = torch.zeros(1, 4), torch.tensor([HOME])
@@ -151,9 +151,9 @@ def retarget(source: Path, profile: dict, out: Path) -> dict:
 
 def verify(out: Path, profile: dict, samples: int = 256) -> dict:
     """Largest pivot/tip and bucket-angle mismatch [mm, deg] to the profile over random training angles."""
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.robot_geometry import RobotKinematics
-    from hydraulic_controller.sensors import policy_joint_offset
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.robot_geometry import RobotKinematics
+    from hydraulic_controller_v1.sensors import policy_joint_offset
 
     kin = ExcavatorKinematics(out)
     generator = torch.Generator().manual_seed(7)

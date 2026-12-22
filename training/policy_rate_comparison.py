@@ -17,9 +17,9 @@ from pathlib import Path
 import yaml
 from filelock import FileLock
 
-from hydraulic_controller import DEFAULT_CHECKPOINT
-from hydraulic_controller.core import model_fingerprint, sha256
-from hydraulic_controller.speed_audit import write_speed_report
+from hydraulic_controller_v1 import DEFAULT_CHECKPOINT
+from hydraulic_controller_v1.core import model_fingerprint, sha256
+from hydraulic_controller_v1.speed_audit import write_speed_report
 from training.overnight import ROOT, Run, prevent_sleep, write_json
 from training.weekend_comparison import selected_checkpoints
 
@@ -62,7 +62,7 @@ def command(plan, name, directory, config, steps, seed, seconds=None):
     excluded = {"model_path", "num_envs", "device", "seed", "policy_hz"}
     overrides = [f"{key}={json.dumps(value)}" for key, value in config.items() if key not in excluded]
     result = [
-        ROOT / "train_controller.py",
+        ROOT / "train_controller_v1.py",
         "--model",
         plan["model"],
         "--run_name",
@@ -310,7 +310,7 @@ def execute(run):
                     f"rotation_smoothness_{job['name']}_{label}",
                     [
                         "-m",
-                        "hydraulic_controller.rotation_benchmark",
+                        "hydraulic_controller_v1.rotation_benchmark",
                         "--checkpoint",
                         selected[job["name"]],
                         "--model",

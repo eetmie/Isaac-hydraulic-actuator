@@ -9,7 +9,7 @@ Isaac Lab root::
         --out ../kaivuriprokkis/configuration_files/profiles/jetson_bucket
     # Per controller
     uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/export_robot_bundle.py export \\
-        --checkpoint models/controller/model_1798.pt --robot jetson_bucket \\
+        --checkpoint models/controller_v1/model_1798.pt --robot jetson_bucket \\
         --out ../kaivuriprokkis/learned_control/bundles/controller_bucket
 
 The native stack (``native_stack/tools/ppo_live.py``) needs no generated profile; pivot and lookahead
@@ -44,9 +44,9 @@ def profile(args) -> None:
     """Write a robot profile whose arm geometry is the controller USD's; IMU/PWM calibration is copied."""
     import yaml
 
-    from hydraulic_controller.core import DEFAULT_ASSET
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.robot_geometry import profile_from_usd
+    from hydraulic_controller_v1.core import DEFAULT_ASSET
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.robot_geometry import profile_from_usd
 
     source = yaml.safe_load((args.source_profile / "control_config.yaml").read_text())
     configuration = profile_from_usd(ExcavatorKinematics(args.asset or DEFAULT_ASSET), copy.deepcopy(source))
@@ -64,8 +64,8 @@ def profile(args) -> None:
 
 
 def export(args) -> None:
-    from hydraulic_controller.bundle import export_bundle
-    from hydraulic_controller.policy import ControllerPolicy
+    from hydraulic_controller_v1.bundle import export_bundle
+    from hydraulic_controller_v1.policy import ControllerPolicy
 
     profile_dir = args.robot_repo / "configuration_files/profiles" / args.robot
     directory = export_bundle(ControllerPolicy(args.checkpoint), args.out, profile_dir)
@@ -73,11 +73,13 @@ def export(args) -> None:
 
 
 def native(args) -> None:
-    from hydraulic_controller import DEFAULT_CHECKPOINT
-    from hydraulic_controller.bundle import export_native_bundle
-    from hydraulic_controller.policy import ControllerPolicy
+    from hydraulic_controller_v1 import DEFAULT_CHECKPOINT
+    from hydraulic_controller_v1.bundle import export_native_bundle
+    from hydraulic_controller_v1.policy import ControllerPolicy
 
-    print(f"Exported {export_native_bundle(ControllerPolicy(args.checkpoint or DEFAULT_CHECKPOINT), args.out)}")
+    print(
+        f"Exported {export_native_bundle(ControllerPolicy(args.checkpoint or DEFAULT_CHECKPOINT), args.out)}"
+    )
 
 
 def main() -> None:

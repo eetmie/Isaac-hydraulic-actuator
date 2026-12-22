@@ -1,374 +1,234 @@
-"""Run, draw with, or benchmark the learned hydraulic valve controller.
+"""Draw with, circle, or benchmark the learned hydraulic valve controller.
 
-Examples from the Isaac Lab root::
+From the Isaac Lab root::
 
     uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode draw
     uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode circle
-    uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode gamepad
-    uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode benchmark --viz none
+    uv run python scripts/Isaac-hydraulic-actuator/run_controller.py --mode benchmark
 
-The policy runs at its trained rate (20 Hz by default) and the frozen hydraulic
-recurrence remains the authoritative state transition at 100 Hz, matching training.
-Draw and circle modes close a proportional position loop around the policy
-(Egli & Hutter, RA-L 2022, eq. 2); gamepad mode commands tip velocity directly.
+Isaac Sim only displays the motion: the learned hydraulics stay the authoritative 100 Hz state, as in training.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import math
 import multiprocessing as mp
 import queue
 import sys
 from pathlib import Path
 
 import numpy as np
+import torch
 
-from hydraulic_controller import DEFAULT_CHECKPOINT
+from hydraulic_controller.core import DT
+from hydraulic_controller.kinematics import DRAWING_BOX
+from hydraulic_controller.policy import DEFAULT_CHECKPOINT, ControllerPolicy
+from hydraulic_controller.trajectory import DrawingSession, validate_stroke
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
-
-
-def resolve_checkpoint(value: str | None) -> Path:
-    """Resolve an explicit checkpoint, else the packaged pivot controller."""
-    path = Path(value).expanduser().resolve() if value else DEFAULT_CHECKPOINT
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    return path
+HOME = [-0.5498, 1.2549, -0.7540, 0.0]  # start of the demo [rad]
 
 
-DEFAULT_SPEED_MM_S = 30.0
+def benchmark(args) -> None:
+    """Score the controller, or the robot's PID, on constant-speed circles; no simulator is launched."""
+    from hydraulic_controller.benchmark import evaluate, format_table, save
+    from hydraulic_controller.policy import JointPID
+
+    policy = ControllerPolicy(args.checkpoint, args.device, args.model)
+    result = evaluate(JointPID(policy.kin, policy.plant.path) if args.pid else policy)
+    for plant, table in result["tables"].items():
+        print(f"{plant} machine\n{format_table(table)}\n")
+    print(f"score {result['score']:.3f}, smooth range {result['smooth_range_mm_s']} mm/s")
+    if args.out:
+        save(result, args.out)
 
 
-def selected_speed(checkpoint: Path, requested: float | None, result_dir: Path) -> float:
-    """Return the cruise speed [m/s]: an override, else 30 mm/s.
+class DrawingWindow:
+    """The mouse drawing window in its own process."""
 
-    A benchmark result tied to this exact checkpoint is only reported, not applied. Results are looked up in
-    ``result_dir`` and in ``benchmark_<checkpoint stem>`` next to the checkpoint.
-    """
-    if requested is not None:
-        if not math.isfinite(requested) or not 1 <= requested <= 120:
-            raise ValueError("--speed-mm-s must be between 1 and 120")
-        return requested / 1000.0
-    from hydraulic_controller.core import sha256
+    def __init__(self, kin, q, session, speed_max_mm_s: float):
+        from hydraulic_controller.draw_ui import open_drawing_window
 
-    for directory in (result_dir, checkpoint.parent / f"benchmark_{checkpoint.stem}"):
-        result = directory / "best_speed.json"
-        if not result.is_file():
-            continue
-        metadata = json.loads(result.read_text())
-        if metadata.get("checkpoint_sha256") == sha256(checkpoint):
-            recommended = float(metadata["recommended_speed_mm_s"])
-            print(f"[INFO] Benchmark recommends {recommended:g} mm/s (--speed-mm-s {recommended:g})")
-            break
-    return DEFAULT_SPEED_MM_S / 1000.0
+        # Shade what the arm cannot reach at the held bucket angle, so strokes are not silently rejected.
+        reachable = kin.reachable_cells(q, DRAWING_BOX, session.angle)
+        context = mp.get_context("spawn")
+        self.kin, self.session, self.incoming, self.outgoing = kin, session, context.Queue(), context.Queue()
+        settings = (DRAWING_BOX.tolist(), 1000 * session.speed, reachable.tolist(), speed_max_mm_s)
+        self.process = context.Process(
+            target=open_drawing_window, args=(self.incoming, self.outgoing, *settings), daemon=True
+        )
+        self.process.start()
 
-
-def circle_path(box: np.ndarray, points: int = 97) -> np.ndarray:
-    """Create a closed circle inset from the validated drawing rectangle."""
-    center = np.array([(box[0] + box[1]) / 2, (box[2] + box[3]) / 2])
-    radius = 0.32 * min(box[1] - box[0], box[3] - box[2])
-    phase = np.linspace(0, 2 * np.pi, points)
-    return center + radius * np.stack((np.cos(phase), np.sin(phase)), axis=1)
-
-
-def drain_ui(incoming, outgoing, kin, plant, box, session, validate_stroke, sketch):
-    """Apply all pending UI requests at a 20 Hz policy boundary."""
-    closing = False
-    while incoming is not None:
-        try:
-            message = incoming.get_nowait()
-        except queue.Empty:
-            break
-        pose, _ = kin.pose_jacobian(plant.q)
-        position = pose[0, :2].detach().cpu().numpy()
-        if message["kind"] == "close":
-            closing = True
-        elif message["kind"] == "speed":
-            session.set_speed(message["mm_s"] / 1000.0)
-        elif message["kind"] == "cancel":
-            session.cancel(position)
-            if message.get("clear"):
-                sketch.clear()
-        elif message["kind"] == "stroke":
+    def handle(self, q: torch.Tensor, sketch) -> bool:
+        """Apply all pending user input; returns False once the window was closed."""
+        while True:
             try:
-                path = validate_stroke(kin, plant.q, np.asarray(message["points"]), box, session.angle)
-                session.submit(path, position)
-            except ValueError as exc:
-                print(f"[WARN] Stroke rejected: {exc}")
-                bad = getattr(exc, "points", np.zeros((0, 2)))
-                # A couple of dozen marks are enough to show where the stroke leaves the reachable area.
-                bad = bad[:: max(1, len(bad) // 20)]
-                outgoing.put({"kind": "error", "text": str(exc), "points": bad.tolist()})
-            else:
-                sketch.show_path(path)
-                outgoing.put({"kind": "path", "points": path.tolist()})
-    return closing
+                message = self.incoming.get_nowait()
+            except queue.Empty:
+                return True
+            position = self.kin.pose_jacobian(q)[0][0, :2].cpu().numpy()
+            if message["kind"] == "close":
+                return False
+            if message["kind"] == "speed":
+                self.session.speed = message["mm_s"] / 1000
+            elif message["kind"] == "cancel":
+                self.session.cancel(position)
+                if message.get("clear"):
+                    sketch.clear()
+            elif message["kind"] == "stroke":
+                try:
+                    path = validate_stroke(
+                        self.kin, q, np.array(message["points"]), DRAWING_BOX, self.session.angle
+                    )
+                except ValueError as error:
+                    print(f"[WARN] Stroke rejected: {error}")
+                    bad = getattr(error, "points", np.zeros((0, 2)))
+                    bad = bad[
+                        :: max(1, len(bad) // 20)
+                    ].tolist()  # enough marks to show where it leaves the area
+                    self.outgoing.put({"kind": "error", "text": str(error), "points": bad})
+                else:
+                    self.session.submit(path, position)
+                    sketch.show_path(path)
+                    self.outgoing.put({"kind": "path", "points": path.tolist()})
+
+    def show(self, pose: np.ndarray, speed: float, valves: torch.Tensor) -> None:
+        reference = self.session.reference
+        turn = np.rad2deg(self.session.angle - pose[2])
+        self.outgoing.put(
+            {
+                "kind": "state",
+                "position": pose[:2].tolist(),
+                "target": reference.tolist(),
+                "phase": self.session.phase,
+                "error_mm": 1000 * float(np.linalg.norm(pose[:2] - reference)),
+                "rotation_error_deg": float((turn + 180) % 360 - 180),
+                "speed_mm_s": 1000 * speed,
+                "valves": valves.tolist(),
+            }
+        )
+
+    def close(self) -> None:
+        self.outgoing.put({"kind": "close"})
+        self.process.join(timeout=2)
+        if self.process.is_alive():
+            self.process.terminate()
 
 
-def run_interactive(args_cli, checkpoint: Path) -> None:
-    """Start Isaac Sim for the scene's simulation config, then play the controller in it."""
+def circle(kin, q: torch.Tensor, angle: float) -> np.ndarray:
+    """The largest reachable circle (up to 60 mm radius) through the tip, laps repeated."""
+    start = kin.pose_jacobian(q)[0][0, :2].cpu().numpy()
+    phase = np.linspace(0, 2 * np.pi, 97)
+    for radius in (0.06, 0.05, 0.04, 0.03, 0.02):
+        for toward in np.linspace(0, 2 * np.pi, 8, endpoint=False):
+            center = start + radius * np.array([np.cos(toward), np.sin(toward)])
+            path = center - radius * np.column_stack((np.cos(phase + toward), np.sin(phase + toward)))
+            try:
+                validate_stroke(kin, q, path, np.array([-9.0, 9.0, -9.0, 9.0]), angle)
+            except ValueError:
+                continue
+            return np.vstack([path] + [path[1:]] * 9)
+    raise RuntimeError("No reachable circle at the start pose")
+
+
+def play(args, policy: ControllerPolicy, sim_cfg) -> None:
+    """Show one machine in Isaac Sim while the shared control loop drives the learned hydraulics."""
     import isaaclab.sim as sim_utils
-    from isaaclab.app import launch_simulation
-    from isaaclab_physx.physics import PhysxCfg
-
-    from hydraulic_controller.policy import ControllerPolicy
-
-    policy = ControllerPolicy(checkpoint, args_cli.device)
-    sim_cfg = sim_utils.SimulationCfg(
-        dt=policy.settings.dt,
-        render_interval=1,
-        device=args_cli.device,
-        physics=PhysxCfg(enable_external_forces_every_iteration=True),
-    )
-    # Starts Kit (see require_kit in entrypoint) and closes it when the block exits.
-    with launch_simulation(sim_cfg, args_cli):
-        play(args_cli, checkpoint, policy, sim_cfg)
-
-
-def play(args_cli, checkpoint: Path, policy, sim_cfg) -> None:
-    """Create one Isaac scene and run the custom deterministic playback loop."""
-    # Kit-only modules (carb, via the gamepad) import only once launch_simulation has started the app.
-    import isaaclab.sim as sim_utils
-    import torch
-    from isaaclab.markers import VisualizationMarkers
-    from isaaclab.markers.config import SPHERE_MARKER_CFG
     from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 
-    from hydraulic_controller.core import HOME, HydraulicPlant, wrap_angle
-    from hydraulic_controller.draw_ui import open_drawing_window
-    from hydraulic_controller.gamepad import GamepadVelocity
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.scene import HydraulicSceneBridge, ViewportSketch, robot_config, setup_scene
-    from hydraulic_controller.trajectory import DrawingSession, validate_stroke
+    from hydraulic_controller.scene import SceneBridge, ViewportSketch, robot_config, setup_scene
 
-    torch.set_num_threads(args_cli.torch_threads)
-    output_dir = Path(args_cli.benchmark_out).resolve()
-    speed = selected_speed(checkpoint, args_cli.speed_mm_s, output_dir)
-    kin = ExcavatorKinematics(policy.asset_path, args_cli.device)
-    settings = policy.settings
-    print(f"[INFO] Checkpoint: {checkpoint}")
-    print(f"[INFO] Requested cruise: {1000 * speed:g} mm/s")
-
+    kin, plant = policy.kin, policy.plant
     sim = sim_utils.SimulationContext(sim_cfg)
     sim.set_camera_view([2.2, 2.2, 1.5], [0.3, 0.0, 0.25])
     scene = InteractiveScene(InteractiveSceneCfg(num_envs=1, env_spacing=2.5, replicate_physics=True))
-    robot = setup_scene(scene, sim.stage, robot_config(str(policy.asset_path)))
+    robot = setup_scene(scene, sim.stage, robot_config(str(kin.path), HOME))
     sim.reset()
-    print(f"[INFO] Fixed base: {robot.is_fixed_base}")
-
-    target_marker = None
-    if args_cli.mode in ("draw", "circle"):
-        target_marker_cfg = SPHERE_MARKER_CFG.copy()
-        target_marker_cfg.markers["sphere"].radius = 0.006
-        target_marker = VisualizationMarkers(
-            target_marker_cfg.replace(prim_path="/Visuals/HydraulicController/target")
-        )
-
-    plant = HydraulicPlant(
-        policy.model_path, kin, 1, args_cli.device, settings, tracked_point=policy.tracked_point
-    )
-    bridge = HydraulicSceneBridge(sim, robot, plant)
-    governor = policy.governor(kin, args_cli.governor_margin)
-    home_ids = torch.zeros(1, dtype=torch.long, device=args_cli.device)
-    requested = torch.zeros(1, 3, device=args_cli.device)
-    pose, _ = kin.pose_jacobian(plant.q)
-    session = DrawingSession(
-        pose[0].cpu().numpy(),
-        speed,
-        kp=args_cli.kp,
-        speed_limit=settings.speed_max,
-        pitch_rate_limit=settings.pitch_rate_max,
-    )
-    gamepad_request = np.zeros(3, dtype=np.float32)
-
-    ui_process = ui_in = ui_out = None
-    gamepad = None
-    sketch = None
-    box = kin.drawing_box(plant.q)
-    if args_cli.mode == "draw":
-        # Shade what the arm cannot reach at the held bucket angle, so strokes are not silently rejected.
-        reachable = kin.reachable_cells(plant.q, box, session.angle)
-        sketch = ViewportSketch(robot.data.root_pos_w.torch[0], box)
-        context = mp.get_context("spawn")
-        ui_in, ui_out = context.Queue(), context.Queue()
-        ui_process = context.Process(
-            target=open_drawing_window,
-            args=(ui_in, ui_out, box.tolist(), 1000 * speed, reachable.tolist(), 1000 * settings.speed_max),
-            daemon=True,
-        )
-        ui_process.start()
-        print(
-            f"[INFO] Drawing box [m]: {box.tolist()}; {reachable.mean():.0%} reachable at the held bucket angle"
-        )
-    elif args_cli.mode == "circle":
-        circle_box = kin.local_reachable_box(plant.q)
-        sketch = ViewportSketch(robot.data.root_pos_w.torch[0], circle_box)
-        path = validate_stroke(kin, plant.q, circle_path(circle_box), circle_box)
-        session.submit(path, pose[0, :2].cpu().numpy())
-        sketch.show_path(path)
+    s = plant.reset(torch.tensor([HOME], device=args.device))
+    bridge = SceneBridge(robot, s)
+    pose = kin.pose_jacobian(s["q"])[0][0].cpu().numpy()
+    low, high = policy.contract.get("smooth_range_mm_s") or (30.0, 60.0)
+    speed = args.speed_mm_s or min(max(40.0, low), high)
+    print(f"[INFO] {args.checkpoint}: cruising at {speed:g} mm/s, smooth range {low:g} to {high:g} mm/s")
+    session = DrawingSession(pose, speed / 1000)
+    sketch, window = ViewportSketch(robot.data.root_pos_w.torch[0], DRAWING_BOX), None
+    if args.mode == "draw":
+        window = DrawingWindow(kin, s["q"], session, high)
     else:
-        gamepad = GamepadVelocity(speed, settings.pitch_rate_max)
-
-    step = 0
-    closing = False
-    drawing_errors = []
+        path = circle(kin, s["q"], session.angle)
+        session.submit(path, pose[:2])
+        sketch.show_path(path)
+    step, errors, speeds = 0, [], []
+    period = policy.decimation * DT
     try:
-        while sim.is_running() and not closing and (not args_cli.max_steps or step < args_cli.max_steps):
-            if step % settings.decimation == 0:
-                pose, jacobian = kin.pose_jacobian(plant.q)
-                twist = torch.einsum("nij,nj->ni", jacobian, plant.v)
-                if args_cli.mode == "draw":
-                    closing = drain_ui(ui_in, ui_out, kin, plant, box, session, validate_stroke, sketch)
-                    command_np = session.command(
-                        pose[0].detach().cpu().numpy(),
-                        twist[0].detach().cpu().numpy(),
-                        settings.dt * settings.decimation,
-                    )
-                elif args_cli.mode == "circle":
-                    command_np = session.command(
-                        pose[0].detach().cpu().numpy(),
-                        twist[0].detach().cpu().numpy(),
-                        settings.dt * settings.decimation,
-                    )
-                else:
-                    if gamepad.wants_reset():
-                        plant.reset(home_ids, torch.tensor([HOME], device=args_cli.device))
-                        bridge.sync()
-                    # Slew toward the stick command at the training command acceleration.
-                    policy_dt = settings.dt * settings.decimation
-                    delta = gamepad.command() - gamepad_request
-                    norm = float(np.linalg.norm(delta[:2]))
-                    delta[:2] *= min(1.0, 0.25 * policy_dt / norm) if norm > 1e-9 else 1.0
-                    delta[2] = np.clip(delta[2], -policy_dt, policy_dt)
-                    gamepad_request += delta
-                    command_np = gamepad_request
-                if sketch is not None:
-                    sketch.trace(pose[0, :2].detach().cpu().numpy(), session.phase)
-                if args_cli.mode != "gamepad" and session.phase == "drawing":
-                    drawing_errors.append(
-                        float(np.linalg.norm(pose[0, :2].detach().cpu().numpy() - session.reference))
-                    )
-                requested[0] = torch.as_tensor(command_np, device=args_cli.device)
-                tracking_request = policy.to_tracking_twist(kin, plant.q, requested)
-                admitted, _ = governor(plant.q, plant.v, tracking_request)
-                plant.begin_action(policy(plant.observe(admitted)))
-                if target_marker is not None:
-                    target_xz = torch.as_tensor(
-                        session.display_target, device=args_cli.device, dtype=pose.dtype
-                    ).reshape(1, 2)
-                    target_position = robot.data.root_pos_w.torch + torch.stack(
-                        (target_xz[:, 0], torch.zeros_like(target_xz[:, 0]), target_xz[:, 1]), dim=1
-                    )
-                    target_marker.visualize(translations=target_position)
-                if ui_out is not None:
-                    error = float(np.linalg.norm(pose[0, :2].detach().cpu().numpy() - session.reference))
-                    ui_out.put(
-                        {
-                            "kind": "state",
-                            "position": pose[0, :2].detach().cpu().tolist(),
-                            "target": session.display_target.tolist(),
-                            "phase": session.phase,
-                            "error_mm": 1000 * error,
-                            "rotation_error_deg": math.degrees(float(wrap_angle(session.angle - pose[0, 2]))),
-                            "speed_mm_s": 1000 * float(twist[0, :2].norm()),
-                            "valves": plant.u[0].detach().cpu().tolist(),
-                        }
-                    )
-            plant.step()
+        while sim.is_running() and (not args.max_steps or step < args.max_steps):
+            if step % policy.decimation == 0:
+                pose, twist = (x[0].cpu().numpy() for x in kin.twist(s["q"], s["v"]))
+                if window and not window.handle(s["q"], sketch):
+                    break
+                sketch.trace(pose[:2], session.phase)
+                if session.phase == "drawing":
+                    errors.append(1000 * np.linalg.norm(pose[:2] - session.reference))
+                    speeds.append(1000 * np.linalg.norm(twist[:2]))
+                measured = kin.pose_jacobian(plant.measure(s)[0])[0][0].cpu().numpy()
+                motion = session.request(measured, period, policy.lookahead_s)
+                u = policy(
+                    s, *(torch.tensor(x[None], dtype=torch.float32, device=args.device) for x in motion)
+                )
+                if window:
+                    window.show(pose, float(np.linalg.norm(twist[:2])), u[0])
+            s = plant.tick(s, u)
+            bridge.state = s
             bridge.sync()
             scene.write_data_to_sim()
             sim.step()
-            scene.update(settings.dt)
+            scene.update(DT)
             step += 1
-            if bool(plant.invalid[0] or plant.limit_hit[0] or kin.colliding(plant.q)[0]):
-                raise RuntimeError(
-                    "Controller stopped after invalid state, a joint limit, or a geometry collision"
-                )
+            if s["failed"][0] or kin.colliding(s["q"])[0]:
+                raise RuntimeError("Stopped at a joint limit or self-collision")
     finally:
-        # Report before leaving launch_simulation: closing the app may end the process.
-        print(f"[INFO] Completed {step} hydraulic steps; PhysX post-step syncs={bridge.post_steps}")
-        if drawing_errors:
+        if errors:
             print(
-                f"[INFO] Drawing position error: mean {1000 * np.mean(drawing_errors):.2f} mm, "
-                f"max {1000 * np.max(drawing_errors):.2f} mm over {len(drawing_errors)} policy steps"
+                f"[INFO] {len(errors)} policy steps on the path: error mean {np.mean(errors):.1f} mm, max "
+                f"{np.max(errors):.1f} mm; speed {np.mean(speeds):.1f} +/- {np.std(speeds):.1f} mm/s"
             )
-        if gamepad is not None:
-            gamepad.close()
-        if ui_out is not None:
-            ui_out.put({"kind": "close"})
-        if ui_process is not None:
-            ui_process.join(timeout=2)
-            if ui_process.is_alive():
-                ui_process.terminate()
-                ui_process.join(timeout=1)
+        if window:
+            window.close()
         bridge.close()
 
 
-def entrypoint() -> int:
-    """Parse once in the parent process, then launch benchmark or Isaac playback."""
-    from isaaclab.app import add_launcher_args
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--mode", choices=("draw", "circle", "benchmark"), default="draw")
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--speed-mm-s", type=float, help="Cruise speed; draw mode starts its slider here")
+    parser.add_argument(
+        "--max-steps", type=int, default=0, help="Stop after this many 100 Hz steps; 0 runs on"
+    )
+    parser.add_argument(
+        "--model", type=Path, help="benchmark: actuator model to run instead of the trained one"
+    )
+    parser.add_argument("--pid", action="store_true", help="benchmark: score the robot's joint PID instead")
+    parser.add_argument("--out", type=Path, help="benchmark: JSON result")
+    if "benchmark" in sys.argv:
+        parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+        benchmark(parser.parse_args())
+        return
 
-    parser = argparse.ArgumentParser(description="Hydraulic end-effector velocity controller")
-    parser.add_argument(
-        "--checkpoint",
-        help="RSL-RL model_*.pt; default is the packaged pivot policy in models/controller_pivot",
-    )
-    parser.add_argument("--mode", choices=("draw", "circle", "gamepad", "benchmark"), default="draw")
-    parser.add_argument(
-        "--speed-mm-s",
-        type=float,
-        help=f"Cruise speed in mm/s; default {DEFAULT_SPEED_MM_S:g}. In draw mode, the initial value of the window's slider",
-    )
-    parser.add_argument("--kp", type=float, default=3.0, help="Position loop gain for draw/circle [1/s]")
-    parser.add_argument(
-        "--governor_margin",
-        type=float,
-        help="Joint-speed governor margin for draw/circle/gamepad: 0 disables, e.g. 0.8 enables; default as trained",
-    )
-    parser.add_argument("--benchmark-out", default=str(ROOT / "runs/controller_benchmark"))
-    parser.add_argument(
-        "--max_steps", type=int, default=0, help="Stop after this many 100 Hz steps; 0 is continuous"
-    )
-    parser.add_argument("--torch_threads", type=int, default=2)
+    import isaaclab.sim as sim_utils
+    from isaaclab.app import add_launcher_args, launch_simulation
+    from isaaclab_physx.physics import PhysxCfg
+
     add_launcher_args(parser)
-    args_cli = parser.parse_args()
-    if args_cli.max_steps < 0:
-        parser.error("--max_steps must be non-negative")
-    if args_cli.torch_threads < 1:
-        parser.error("--torch_threads must be positive")
-    try:
-        checkpoint = resolve_checkpoint(args_cli.checkpoint)
-    except (FileNotFoundError, ValueError) as exc:
-        parser.error(str(exc))
-
-    # Benchmark the shared plant directly; no stage or rendering is involved.
-    if args_cli.mode == "benchmark":
-        import torch
-
-        from hydraulic_controller.benchmark import BenchmarkConfig, run_benchmark
-
-        torch.set_num_threads(args_cli.torch_threads)
-        try:
-            output = run_benchmark(
-                checkpoint, args_cli.benchmark_out, args_cli.device, BenchmarkConfig(kp=args_cli.kp)
-            )
-        except (ValueError, RuntimeError, FileNotFoundError) as exc:
-            parser.error(str(exc))
-        print(f"[INFO] Benchmark complete: {output}")
-        return 0
-
-    # Default to the Kit viewer; an explicit --viz (including --viz none) is the user's choice.
-    if args_cli.visualizer is None:
-        args_cli.visualizer = ["kit"]
-    # The gamepad reader and scene helpers use Kit-only APIs (carb, omni.kit) that the config tree
-    # cannot express, so ask launch_simulation for Kit explicitly.
-    args_cli.require_kit = True
-    run_interactive(args_cli, checkpoint)
-    return 0
+    args = parser.parse_args()
+    if args.visualizer is None:
+        args.visualizer = ["kit"]
+    args.require_kit = True  # the scene helpers use Kit-only APIs
+    physics = PhysxCfg(enable_external_forces_every_iteration=True)
+    sim_cfg = sim_utils.SimulationCfg(dt=DT, render_interval=1, device=args.device, physics=physics)
+    with launch_simulation(sim_cfg, args):
+        # Loading the policy reads the USD asset; before Kit has started that would load a second, clashing USD library.
+        play(args, ControllerPolicy(args.checkpoint, args.device), sim_cfg)
 
 
 if __name__ == "__main__":
-    raise SystemExit(entrypoint())
+    main()

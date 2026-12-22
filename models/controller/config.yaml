@@ -1,0 +1,60 @@
+agent:
+  activation: elu
+  damping: 0.9
+  discount: 0.99
+  hidden:
+  - 128
+  - 128
+  horizon_s: 1.2
+  learning_rate: 0.001
+  noise: 0.1
+  noise_hold_s: 0.05
+  saturation_cost: 0.01
+  trace: 0.95
+env:
+  acceleration:
+  - 0.05
+  - 0.25
+  asset: assets/excavator_bucket_rocking.usd
+  device: cuda:0
+  disturbances:
+    angle_bias: 0.01
+    gyro_bias: 0.003
+    gyro_noise: 0.002
+    joint_speed: 0.2
+    kicks: 0.008
+    sensor_delay_s: 0.02
+    valve_delay_s: 0.04
+    valve_gain: 0.1
+    valve_offset: 0.02
+  episode_s: 10.0
+  fine_error: 0.2
+  governor_margin: 0.8
+  hold_s:
+  - 2.0
+  - 6.0
+  jump_error: 0.1
+  jump_weight: 0.5
+  lookahead_s:
+  - 0.05
+  - 0.1
+  - 0.15
+  - 0.2
+  min_radius: 0.04
+  model: models/model_booms
+  num_envs: 4096
+  policy_hz: 20
+  position_s: 0.2
+  position_weight: 0.5
+  reference_share: 0.7
+  rotation_s: 0.5
+  rotation_weight: 0.5
+  seed: 44
+  smooth_weight: 1.0
+  step_cost: 0.05
+  stop_prob: 0.1
+  straight_prob: 0.35
+  travel_cost: 0.05
+  turn_bucket_prob: 0.4
+iterations: 6000
+method: gradient

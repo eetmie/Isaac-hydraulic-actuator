@@ -4,11 +4,18 @@ import numpy as np
 import pytest
 import torch
 
-from hydraulic_controller.closed_loop import rollout
-from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL
-from hydraulic_controller.pid import JointPIDController, PidGains
-from hydraulic_controller.pid_tuning import CMAES, TuneConfig, score, to_gains, to_vector, vector_to_pid_gains
-from hydraulic_controller.tasks import Scenario, TaskConfig, prepare
+from hydraulic_controller_v1.closed_loop import rollout
+from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL
+from hydraulic_controller_v1.pid import JointPIDController, PidGains
+from hydraulic_controller_v1.pid_tuning import (
+    CMAES,
+    TuneConfig,
+    score,
+    to_gains,
+    to_vector,
+    vector_to_pid_gains,
+)
+from hydraulic_controller_v1.tasks import Scenario, TaskConfig, prepare
 
 DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 

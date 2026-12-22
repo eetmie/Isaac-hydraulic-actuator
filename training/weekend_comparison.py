@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 from filelock import FileLock
 
-from hydraulic_controller.speed_audit import SPEEDS_MM_S, write_speed_report
+from hydraulic_controller_v1.speed_audit import SPEEDS_MM_S, write_speed_report
 from training.friday_extension import wait_for_base
 from training.overnight import ROOT, Run, prevent_sleep, write_json
 from training.rotation_ablation import VARIANTS
@@ -109,7 +109,7 @@ def command(plan, model, name, directory, config, steps, seed, seconds=None):
     excluded = {"model_path", "num_envs", "device", "seed"}
     overrides = [f"{key}={json.dumps(value)}" for key, value in config.items() if key not in excluded]
     cmd = [
-        ROOT / "train_controller.py",
+        ROOT / "train_controller_v1.py",
         "--model",
         model,
         "--run_name",
@@ -463,7 +463,7 @@ def execute(run):
         directory = run.out / "rotation" / f"seed{choice['seed']}" / choice["method"]
         cmd = [
             "-m",
-            "hydraulic_controller.rotation_benchmark",
+            "hydraulic_controller_v1.rotation_benchmark",
             "--checkpoint",
             choice["checkpoint"],
             "--out",

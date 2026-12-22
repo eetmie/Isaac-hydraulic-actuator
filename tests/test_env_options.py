@@ -7,9 +7,15 @@ from pathlib import Path
 import pytest
 import torch
 
-from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL, HOME, HydraulicModelBatch, MixedModelBatch
-from hydraulic_controller.kinematics import ExcavatorKinematics
-from hydraulic_controller.speed_limits import SpeedTable
+from hydraulic_controller_v1.core import (
+    DEFAULT_ASSET,
+    DEFAULT_MODEL,
+    HOME,
+    HydraulicModelBatch,
+    MixedModelBatch,
+)
+from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+from hydraulic_controller_v1.speed_limits import SpeedTable
 
 ROOT = Path(__file__).resolve().parents[1]
 needs_models = pytest.mark.skipif(not DEFAULT_MODEL.exists(), reason="actuator model missing")
@@ -47,7 +53,7 @@ def test_mixed_batch_runs_each_environment_on_its_own_network(models):
 
 @needs_models
 def test_plant_contract_names_the_extra_models(models):
-    from hydraulic_controller.core import HydraulicPlant
+    from hydraulic_controller_v1.core import HydraulicPlant
 
     kin = ExcavatorKinematics(DEFAULT_ASSET, "cpu")
     primary, alternate = models
@@ -77,14 +83,14 @@ def test_speed_table_interpolates_and_wraps_direction():
 
 @needs_models
 def test_achievable_commands_stay_inside_their_fraction_of_the_table(monkeypatch):
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     flat = SpeedTable(
         [torch.linspace(-3, 3, 2) for _ in range(3)],
         torch.tensor([0.0, 180.0]),
         torch.full((2, 2, 2, 2), 0.05),
     )
-    import hydraulic_controller.speed_limits as speed_limits
+    import hydraulic_controller_v1.speed_limits as speed_limits
 
     monkeypatch.setattr(speed_limits.SpeedTable, "load_or_build", classmethod(lambda cls, *a, **k: flat))
     cfg = HydraulicControlEnvCfg(
@@ -102,7 +108,7 @@ def test_achievable_commands_stay_inside_their_fraction_of_the_table(monkeypatch
 
 
 def test_default_config_uses_pivot_tracking_without_reward_retuning():
-    from hydraulic_controller.env import HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnvCfg
 
     cfg = HydraulicControlEnvCfg()
     assert cfg.tracked_point == "pivot" and cfg.angular_weight == 0.5 and not cfg.pose_priority
@@ -125,7 +131,7 @@ def test_pivot_offset_matches_the_kinematics():
 
 @needs_models
 def test_motion_starts_continue_moving_states_with_their_histories(models):
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     cfg = HydraulicControlEnvCfg(
         num_envs=64,
@@ -148,7 +154,7 @@ def test_motion_starts_continue_moving_states_with_their_histories(models):
 
 @needs_models
 def test_pivot_environment_observes_and_rewards_the_pivot():
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     env = HydraulicControlEnv(HydraulicControlEnvCfg(num_envs=8, device="cpu"))
     assert env.contract()["tracked_point"] == "pivot" and env.governor.point == "pivot"
@@ -164,7 +170,7 @@ def test_pivot_environment_observes_and_rewards_the_pivot():
 def test_pose_priority_weights_rotation_like_fixed_angular_weights(w, angular):
     """w scales both angular terms; w = 1/3 reproduces the fixed 0.5 / 0.5 weights the original recipe used."""
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     fixed = HydraulicControlEnv(
         HydraulicControlEnvCfg(
@@ -182,7 +188,7 @@ def test_pose_priority_weights_rotation_like_fixed_angular_weights(w, angular):
 @needs_models
 def test_pose_priority_is_one_noise_free_observation_and_in_the_contract():
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     env = HydraulicControlEnv(HydraulicControlEnvCfg(num_envs=32, device="cpu", pose_priority=True))
     plain = env.plant.contract()
@@ -202,7 +208,7 @@ def test_pose_priority_is_one_noise_free_observation_and_in_the_contract():
 @needs_models
 def test_carriage_rate_penalty_only_lowers_the_reward():
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     rewards = {}
     for weight in (0.0, 1.0):
@@ -222,14 +228,14 @@ def test_carriage_rate_penalty_only_lowers_the_reward():
 def test_time_scaled_rewards_weigh_each_second_alike_at_any_policy_rate(hz):
     """Tracking and penalty terms are per 0.05 s: one simulated second weighs 20 units at every policy rate."""
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     env = HydraulicControlEnv(HydraulicControlEnvCfg(num_envs=2, device="cpu", policy_hz=hz))
     assert env.time_scale * hz == pytest.approx(20.0)
 
 
 def test_controller_policy_appends_the_pose_priority_slider():
-    from hydraulic_controller.policy import ControllerPolicy
+    from hydraulic_controller_v1.policy import ControllerPolicy
 
     policy = ControllerPolicy.__new__(ControllerPolicy)
     policy.contract = {"observation_dim": 5, "pose_priority": {"default": 1 / 3}}
@@ -243,7 +249,7 @@ def test_controller_policy_appends_the_pose_priority_slider():
 @needs_models
 def test_lookahead_is_the_request_the_environment_will_make():
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     steps, n = 4, 64
     # Short holds so target switches happen inside the window; long episodes so few envs reset.
@@ -276,7 +282,7 @@ def test_lookahead_is_the_request_the_environment_will_make():
 @needs_models
 def test_acceleration_tracking_only_raises_the_reward():
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     rewards = {}
     for weight in (0.0, 0.4):
@@ -292,7 +298,7 @@ def test_acceleration_tracking_only_raises_the_reward():
 
 
 def test_controller_policy_holds_the_request_without_lookahead():
-    from hydraulic_controller.policy import ControllerPolicy
+    from hydraulic_controller_v1.policy import ControllerPolicy
 
     policy = ControllerPolicy.__new__(ControllerPolicy)
     policy.contract = {"observation_dim": 4 + 2 * 3}

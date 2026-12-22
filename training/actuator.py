@@ -17,8 +17,8 @@ import numpy as np
 import torch
 
 from actuators.hydraulic_actuator import HydraulicActuatorNet
-from hydraulic_controller.core import DEFAULT_MODEL, ROOT, model_fingerprint
-from hydraulic_controller.sensors import SENSOR_CONTRACT
+from hydraulic_controller_v1.core import DEFAULT_MODEL, ROOT, model_fingerprint
+from hydraulic_controller_v1.sensors import SENSOR_CONTRACT
 
 DEFAULT_OUT = ROOT / "runs/actuator"
 

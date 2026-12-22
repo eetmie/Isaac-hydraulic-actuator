@@ -1,457 +1,211 @@
-"""Shared, simulator-independent hydraulic recurrence and policy observations."""
+"""The learned hydraulic machine: frozen actuator network, hidden disturbances, sensors and policy observations.
+
+The state is a flat dictionary of tensors with one row per machine and :meth:`HydraulicPlant.tick` is a pure
+function of it, so training, benchmark and Isaac playback all share (and training compiles) the same 100 Hz step.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from actuators import HydraulicActuatorNet
 
+from .kinematics import JOINT_NAMES, ExcavatorKinematics
+
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = ROOT / "models/actuator"
-DEFAULT_ASSET = ROOT / "assets/excavator_bucket_rocking.usd"
-JOINT_NAMES = ["revolute_lift", "revolute_tilt", "revolute_tool", "revolute_carriage_pitch"]
-HOME = [-0.5498, 1.2549, -0.7540, 0.0]
-CONTRACT_VERSION = 2
-MAX_ACTION_DELAY_STEPS = 3
-OBSERVATION_FIELDS = [
-    "q",
-    "current_and_past_v_every_20ms",
-    "past_commanded_u",
-    "tip_xz",
-    "sin_pitch",
-    "cos_pitch",
-    "arm_tip_twist",
-    "admitted_command",
-    "command_minus_arm_tip_twist",
-]
+DEFAULT_MODEL = ROOT / "models/model_booms"
+DT = 0.01  # hydraulic and sensor period [s]
+MODEL_FILES = ("model_meta.json", "mlp_state_dict.pt", "x_mean.npy", "x_std.npy", "y_mean.npy", "y_std.npy")
+KICK_MEMORY = 0.8  # correlation of the random kicks from one tick to the next
+MAX_DELAY = 10  # longest supported valve or sensor delay [ticks]
 
 
-@dataclass
-class ControllerSettings:
-    """Shared timing and command bounds, in seconds, meters and radians."""
+def model_fingerprint(model: str | Path) -> dict[str, str]:
+    """SHA-256 of every file which determines hydraulic inference."""
+    return {name: hashlib.sha256((Path(model) / name).read_bytes()).hexdigest() for name in MODEL_FILES}
 
-    dt: float = 0.01
-    decimation: int = 5
-    speed_max: float = 0.12
-    pitch_rate_max: float = 0.3
-    joint_margin: float = 0.06
-    lookahead: float = 0.8
-    velocity_limit: float = 2.0
+
+@dataclass(frozen=True)
+class Disturbances:
+    """Hidden differences between the nominal model and a real machine, drawn per episode. All zero = nominal.
+
+    Ranges are symmetric, delays are uniform from zero. The sensor noise matches still and steadily moving stretches
+    of the recordings; angle errors are slow offsets there, not white noise. Kicks are the motion the network cannot
+    predict: their size makes simulated and recorded motion drift apart as fast as the network's predictions do, and
+    with it a controller moves as unevenly on a simulated circle as it did on the robot.
+    """
+
+    valve_gain: float = 0.1  # +/- fraction of the commanded opening
+    valve_offset: float = 0.02  # +/- normalized opening
+    joint_speed: float = 0.2  # +/- fraction of the predicted joint speeds
+    kicks: float = (
+        0.008  # random velocity changes per tick while a joint moves, relative to its full-valve speed
+    )
+    valve_delay_s: float = 0.04  # beyond the delay the actuator network already learned
+    sensor_delay_s: float = 0.02
+    gyro_noise: float = 0.002  # white, per link [rad/s]
+    gyro_bias: float = 0.003  # +/- per link [rad/s]
+    angle_bias: float = 0.01  # +/- per joint [rad]
 
     def __post_init__(self):
-        if self.dt != 0.01:
-            raise ValueError("This controller contract requires 100 Hz hydraulics")
-        if isinstance(self.decimation, bool) or not isinstance(self.decimation, int) or self.decimation < 1:
-            raise ValueError("Policy decimation must be a positive integer")
-        if any(not math.isfinite(v) or v <= 0 for v in asdict(self).values()):
-            raise ValueError("Controller settings must be finite and positive")
-
-    @property
-    def policy_dt(self) -> float:
-        """Policy period [s]."""
-        return self.dt * self.decimation
-
-    @property
-    def policy_hz(self) -> float:
-        """Policy update rate [Hz]."""
-        return 1.0 / self.policy_dt
+        if any(not math.isfinite(value) or value < 0 for value in vars(self).values()):
+            raise ValueError("Disturbances must be finite and nonnegative")
+        if max(self.valve_delay_s, self.sensor_delay_s) > MAX_DELAY * DT:
+            raise ValueError(f"Delays above {MAX_DELAY * DT} s are not supported")
 
 
-def sha256(path: Path) -> str:
-    """Fingerprint a model or geometry file."""
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+NOMINAL = Disturbances(**dict.fromkeys(Disturbances.__dataclass_fields__, 0.0))
 
 
-def portable_path(path: Path) -> str:
-    """Store a path inside this repository relative to its root, so checkpoints survive a move or clone."""
-    path = Path(path).resolve()
-    return path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
+def push(history: torch.Tensor, newest: torch.Tensor) -> torch.Tensor:
+    """Newest-first history [N, T, C] with one more sample."""
+    return torch.cat((newest[:, None], history[:, :-1]), dim=1)
 
 
-def resolve_path(value: str | Path) -> Path:
-    """Resolve a stored contract path; relative paths are taken from this repository's root."""
-    path = Path(value)
-    return path if path.is_absolute() else ROOT / path
-
-
-def model_fingerprint(model: Path) -> dict[str, str]:
-    """Fingerprint all files which determine hydraulic inference."""
-    return {
-        name: sha256(Path(model) / name)
-        for name in (
-            "model_meta.json",
-            "mlp_state_dict.pt",
-            "x_mean.npy",
-            "x_std.npy",
-            "y_mean.npy",
-            "y_std.npy",
-        )
-    }
-
-
-class HydraulicModelBatch:
-    """Frozen actuator with independent histories for a batch of environments."""
-
-    def __init__(self, model: str | Path, count: int, device: str, dt: float = 0.01):
-        self.path = Path(model).resolve()
-        self.meta = json.loads((self.path / "model_meta.json").read_text())
-        if self.meta.get("simulation_joint_names") != JOINT_NAMES:
-            raise ValueError("Controller requires boom/arm/bucket/carriage-pitch motion channels")
-        source = HydraulicActuatorNet(self.path, device=device, sim_dt=dt)
-        if source.num_commands != 3:
-            raise ValueError("Controller requires three hydraulic valve channels")
-        self.source = source
-        self.net = source._model.requires_grad_(False).eval()
-        self.q_history = torch.zeros(count, source.hist_q, 4, device=device)
-        self.v_history = torch.zeros(count, len(source._qdot_buf), 4, device=device)
-        self.u_history = torch.zeros(count, len(source._u_buf), 3, device=device)
-        self.primed = torch.zeros(count, dtype=torch.bool, device=device)
-
-    def reset(self, ids: torch.Tensor) -> None:
-        """Clear only the specified environment histories."""
-        self.q_history[ids] = 0
-        self.v_history[ids] = 0
-        self.u_history[ids] = 0
-        self.primed[ids] = False
-
-    @torch.no_grad()
-    def predict(self, q: torch.Tensor, v: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-        """Predict next velocity [rad/s] from q [rad], v [rad/s], valves [-1, 1]."""
-        for history, current in ((self.q_history, q), (self.v_history, v), (self.u_history, u)):
-            history[:, 1:] = history[:, :-1].clone()
-            history[:, 0] = current
-        self.q_history[~self.primed] = q[~self.primed, None, :]
-        self.primed[:] = True
-        src = self.source
-        features = []
-        if src._has_q:
-            features.append(self.q_history.flatten(1))
-        if src.hist_qdot:
-            features.append(self.v_history[:, :: src.qdot_stride].flatten(1))
-        features.append(self.u_history[:, :: src.u_stride].flatten(1))
-        x = torch.cat(features, dim=1)
-        prediction = self.net((x - src._x_mean) / src._x_std) * src._y_std + src._y_mean
-        return v + prediction if src.target_mode == "delta_velocity" else prediction
-
-
-class MixedModelBatch(HydraulicModelBatch):
-    """Several actuator networks behind one batch: environment ``i`` always runs model ``i % len(models)``.
-
-    The histories stay shared, so every model must use the same input layout as the first one (checked). Training
-    against several twins keeps a policy from fitting one network's quirks; the first model stays the reference
-    for observations and the checkpoint contract.
-    """
-
-    def __init__(self, models, count: int, device: str, dt: float = 0.01):
-        super().__init__(models[0], count, device, dt)
-        self.paths = [Path(m).resolve() for m in models]
-        self.sources, self.nets = [self.source], [self.net]
-        layout = ("hist_q", "hist_qdot", "hist_u", "qdot_stride", "u_stride", "target_mode", "_has_q")
-        for model in models[1:]:
-            other = HydraulicModelBatch(model, 1, device, dt)
-            if any(getattr(other.source, key) != getattr(self.source, key) for key in layout):
-                raise ValueError(f"{model} uses a different input layout than {models[0]}")
-            if other.meta.get("simulation_joint_names") != self.meta.get("simulation_joint_names"):
-                raise ValueError(f"{model} drives different joints than {models[0]}")
-            self.sources.append(other.source)
-            self.nets.append(other.net)
-        self.group = torch.arange(count, device=device) % len(models)
-
-    @torch.no_grad()
-    def predict(self, q: torch.Tensor, v: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
-        """``HydraulicModelBatch.predict``, with each environment's own network."""
-        for history, current in ((self.q_history, q), (self.v_history, v), (self.u_history, u)):
-            history[:, 1:] = history[:, :-1].clone()
-            history[:, 0] = current
-        self.q_history[~self.primed] = q[~self.primed, None, :]
-        self.primed[:] = True
-        src = self.source
-        features = []
-        if src._has_q:
-            features.append(self.q_history.flatten(1))
-        if src.hist_qdot:
-            features.append(self.v_history[:, :: src.qdot_stride].flatten(1))
-        features.append(self.u_history[:, :: src.u_stride].flatten(1))
-        x = torch.cat(features, dim=1)
-        prediction = torch.empty_like(v)
-        for k, (source, net) in enumerate(zip(self.sources, self.nets)):
-            rows = self.group == k
-            prediction[rows] = (
-                net((x[rows] - source._x_mean) / source._x_std) * source._y_std + source._y_mean
-            )
-        return v + prediction if src.target_mode == "delta_velocity" else prediction
-
-
-
-class DeadbandGate:
-    """Extra spool dead time when a valve opens from a re-centered spool or reverses through center.
-
-    A closed spool must first cross the valve's deadband (overlap) before oil flows: on the machine the joint
-    starts moving 110-130 ms after a command from closed, but only 50-90 ms after a further opening. The
-    learned actuators get the closed-to-open onset partly wrong, so ``ticks`` [count, 3, 2] holds per joint
-    and direction (-, +) how many 100 Hz ticks an opening command stays at zero. The spool counts as re-centered
-    after ``min_closed`` ticks at |u| < ``closed``; reopening the same way sooner, or an open valve, is untouched
-    (on the recordings this keeps the 10-30 s rollout error at the ungated level). All zeros is the identity.
-    """
-
-    STATE = ("wait", "sign", "closed_for")
-
-    def __init__(self, count: int, device: str, closed: float = 0.03, min_closed: int = 10):
-        self.ticks = torch.zeros(count, 3, 2, dtype=torch.long, device=device)
-        self.wait = torch.zeros(count, 3, dtype=torch.long, device=device)
-        self.sign = torch.zeros(count, 3, dtype=torch.long, device=device)   # open direction, 0 = re-centered
-        self.closed_for = torch.zeros(count, 3, dtype=torch.long, device=device)
-        self.closed, self.min_closed = closed, min_closed
-
-    def reset(self, ids: torch.Tensor) -> None:
-        self.wait[ids] = 0
-        self.sign[ids] = 0
-        self.closed_for[ids] = 0
-
-    def __call__(self, u: torch.Tensor) -> torch.Tensor:
-        closed = u.abs() < self.closed
-        sign = torch.where(u > 0, 1, -1)
-        self.closed_for = torch.where(closed, self.closed_for + 1, 0)
-        opening = ~closed & (sign != self.sign)
-        self.wait = torch.where(opening, self.wait + 1, 0)
-        need = torch.gather(self.ticks, 2, (sign > 0).long()[..., None])[..., 0]
-        opened = opening & (self.wait > need)
-        recentered = closed & (self.closed_for >= self.min_closed)
-        self.sign = torch.where(recentered, 0, torch.where(opened, sign, self.sign))
-        self.wait = torch.where(opened, 0, self.wait)
-        return torch.where(opening & ~opened, 0.0, u)
+def limit_gap(gap: torch.Tensor, limit: tuple[float, float]) -> torch.Tensor:
+    """Pose errors [N, 3] shortened to at most ``limit`` = (m, rad); the reference waits for an arm further behind."""
+    scale = (limit[0] / gap[:, :2].norm(dim=1, keepdim=True).clamp_min(1e-9)).clamp_max(1)
+    return torch.cat((gap[:, :2] * scale, gap[:, 2:].clamp(-limit[1], limit[1])), dim=1)
 
 
 class HydraulicPlant:
-    """Authoritative learned state, shared by training, benchmark and Isaac playback.
+    """Joint motion of a batch of machines under valve commands in [-1, 1]."""
 
-    The policy commands ``u_cmd``. The actuator model receives ``u``, which may differ by a hidden per-environment
-    valve gain, offset and transport delay (all identity by default). Observations only expose ``u_cmd``, as on
-    the real machine where the controller knows what it sent, not what the spool did.
+    def __init__(self, kinematics: ExcavatorKinematics, model: str | Path = DEFAULT_MODEL):
+        self.kin, self.device, self.path = kinematics, kinematics.device, Path(model).resolve()
+        net = HydraulicActuatorNet(self.path, device=self.device, sim_dt=DT)
+        layout = (net.hist_q, net._has_q, net.qdot_stride, net.target_mode, net.num_commands)
+        if layout != (1, True, 1, "delta_velocity", 3) or net.meta["simulation_joint_names"] != JOINT_NAMES:
+            raise ValueError(
+                f"{model} is not a boom/arm/bucket/carriage-pitch actuator with the expected inputs"
+            )
+        self.net = net._model.requires_grad_(False).eval()
+        self.x_mean, self.x_std, self.y_mean, self.y_std = net._x_mean, net._x_std, net._y_mean, net._y_std
+        self.v_taps, self.u_taps, self.u_stride = net.hist_qdot, len(net._u_buf), net.u_stride
+        self.observation_dim = 4 + 4 * len(range(0, self.v_taps, 2)) + 3 * net.hist_u + 13
+        self.full_speed = torch.ones(3, device=self.device)
+        self.joint_speeds = (
+            self._joint_speeds()
+        )  # at fully open valves, shape [3, 2] = (retract, extend) [rad/s]
+        self.full_speed = self.joint_speeds.mean(1)
 
-    ``speed_scale`` multiplies the model's joint velocities before integration, while the network keeps its own
-    unscaled history. It emulates the measured model-vs-machine speed spread without leaving the model's data range.
+    def reset(self, q: torch.Tensor, disturb: Disturbances = NOMINAL) -> dict[str, torch.Tensor]:
+        """State of machines at rest at angles q [N, 4] rad, with freshly drawn disturbances."""
+        n, device = len(q), q.device
 
-    ``extra_models`` spreads the environments over further actuator networks (see ``MixedModelBatch``).
-    ``tracked_point`` picks the point whose twist is observed and tracked (``kinematics.TRACKED_POINTS``).
-    """
+        def spread(width, channels):
+            return width * (2 * torch.rand(n, channels, device=device) - 1)
 
-    # Everything that defines an environment's motion and its histories (see ``copy_state``).
-    STATE = ("q", "v", "_v_model", "u", "u_cmd", "u_cmd_history", "_queue", "latched")
+        def delay(seconds):
+            return torch.randint(round(seconds / DT) + 1, (n,), device=device)
 
-    def __init__(
-        self,
-        model: str | Path,
-        kinematics,
-        count: int,
-        device: str,
-        settings: ControllerSettings | None = None,
-        extra_models: tuple = (),
-        tracked_point: str = "tip",
-    ):
-        from .kinematics import TRACKED_POINTS
-
-        if tracked_point not in TRACKED_POINTS:
-            raise ValueError(f"unknown tracked point {tracked_point!r}")
-        self.settings = settings or ControllerSettings()
-        self.tracked_point = tracked_point
-        self.device = device
-        self.count = count
-        self.kinematics = kinematics
-        if extra_models:
-            self.model = MixedModelBatch([model, *extra_models], count, device, self.settings.dt)
-        else:
-            self.model = HydraulicModelBatch(model, count, device, self.settings.dt)
-        self.q = torch.tensor(HOME, device=device).repeat(count, 1)
-        self.v = torch.zeros_like(self.q)
-        self._v_model = torch.zeros_like(self.q)
-        self.speed_scale = torch.ones_like(self.q)
-        self.u = torch.zeros(count, 3, device=device)
-        self.u_cmd = torch.zeros_like(self.u)
-        self.u_cmd_history = torch.zeros_like(self.model.u_history)
-        self.valve_gain = torch.ones_like(self.u)
-        self.valve_offset = torch.zeros_like(self.u)
-        self.action_delay = torch.zeros(count, dtype=torch.long, device=device)
-        self._queue = torch.zeros(count, MAX_ACTION_DELAY_STEPS + 1, 3, device=device)
-        self._rows = torch.arange(count, device=device)
-        self.latched = torch.zeros(count, 3, dtype=torch.int8, device=device)
-        self.deadband = DeadbandGate(count, device)   # hidden like the valve gain; identity by default
-        self.invalid = torch.zeros(count, dtype=torch.bool, device=device)
-        self.limit_hit = self.invalid.clone()
-        self.velocity_clipped = self.invalid.clone()
-        self.steps = 0
-
-    def reset(self, ids: torch.Tensor, q: torch.Tensor | None = None) -> None:
-        """Reset selected environments to q [rad] at rest with neutral valve histories."""
-        self.q[ids] = torch.tensor(HOME, device=self.device) if q is None else q
-        self.v[ids] = 0
-        self._v_model[ids] = 0
-        self.u[ids] = 0
-        self.u_cmd[ids] = 0
-        self.u_cmd_history[ids] = 0
-        self._queue[ids] = 0
-        self.latched[ids] = 0
-        self.deadband.reset(ids)
-        self.invalid[ids] = False
-        self.limit_hit[ids] = False
-        self.velocity_clipped[ids] = False
-        self.model.reset(ids)
-
-    def copy_state(self, ids: torch.Tensor, source: HydraulicPlant, rows: torch.Tensor) -> None:
-        """Continue environments ``ids`` from ``source``'s ``rows``: pose, motion and all histories.
-
-        Hidden perturbations stay this plant's own; the velocity is rescaled by this plant's ``speed_scale``.
-        """
-        for name in self.STATE:
-            getattr(self, name)[ids] = getattr(source, name)[rows]
-        for name in DeadbandGate.STATE:
-            getattr(self.deadband, name)[ids] = getattr(source.deadband, name)[rows]
-        for name in ("q_history", "v_history", "u_history", "primed"):
-            getattr(self.model, name)[ids] = getattr(source.model, name)[rows]
-        self.v[ids] = self._v_model[ids] * self.speed_scale[ids]
-        for flag in (self.invalid, self.limit_hit, self.velocity_clipped):
-            flag[ids] = False
-
-    def begin_action(self, actions: torch.Tensor) -> None:
-        """Map unconstrained policy actions to normalized valve commands with tanh."""
-        self.invalid |= ~torch.isfinite(actions).all(dim=1)
-        self.u_cmd.copy_(torch.tanh(torch.nan_to_num(actions)))
-        self.limit_hit.zero_()
-        self.velocity_clipped.zero_()
-
-    @torch.no_grad()
-    def step(self) -> None:
-        """Advance exactly one hydraulic timestep [0.01 s]."""
-        cfg = self.settings
-        self._queue[:, 1:] = self._queue[:, :-1].clone()
-        self._queue[:, 0] = self.u_cmd
-        delayed = self._queue[self._rows, self.action_delay]
-        self.u.copy_(self.deadband((self.valve_gain * delayed + self.valve_offset).clamp(-1.0, 1.0)))
-        self.u_cmd_history[:, 1:] = self.u_cmd_history[:, :-1].clone()
-        self.u_cmd_history[:, 0] = self.u_cmd
-        model_velocity = self.model.predict(self.q, self._v_model, self.u)
-        finite = torch.isfinite(model_velocity).all(dim=1)
-        self.invalid |= ~finite
-        model_velocity = torch.where(finite[:, None], model_velocity, 0.0)
-        self.velocity_clipped |= (model_velocity.abs() > cfg.velocity_limit).any(dim=1)
-        model_velocity = model_velocity.clamp(-cfg.velocity_limit, cfg.velocity_limit)
-        limits = self.kinematics.limits
-        # Vectorized equivalent of the demo's EndStopGuard, including arrival/reversal semantics.
-        pushing = torch.where(self.u > 0.05, 1, torch.where(self.u < -0.05, -1, 0))
-        self.latched[self.latched != pushing] = 0
-        lower = (self.q[:, :3] <= limits[:3, 0] + 1e-6) & (pushing == -1)
-        upper = (self.q[:, :3] >= limits[:3, 1] - 1e-6) & (pushing == 1)
-        self.latched[lower] = -1
-        self.latched[upper] = 1
-        model_velocity[:, :3] = torch.where(self.latched != 0, 0.0, model_velocity[:, :3])
-        velocity = model_velocity * self.speed_scale
-        proposed = self.q + cfg.dt * velocity
-        self.latched[(proposed[:, :3] < limits[:3, 0]) & (pushing == -1)] = -1
-        self.latched[(proposed[:, :3] > limits[:3, 1]) & (pushing == 1)] = 1
-        clamped = proposed.clamp(limits[:, 0], limits[:, 1])
-        hit = clamped != proposed
-        self.limit_hit |= hit.any(dim=1)
-        self.v.copy_(torch.where(hit, 0.0, velocity))
-        self._v_model.copy_(torch.where(hit, 0.0, model_velocity))
-        self.q.copy_(clamped)
-        self.steps += 1
-
-    def tip_state(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return tip pose [m, m, rad] and the tip twist [m/s, m/s, rad/s] driven by the three arm joints.
-
-        Carriage pitch is excluded: rocking cannot be controlled through the valves, so it is not tracked.
-        Evaluation and operator interfaces always use the tip, regardless of the policy's tracking point.
-        """
-        pose, jacobian = self.kinematics.pose_jacobian(self.q)
-        twist = torch.einsum("nij,nj->ni", jacobian[:, :, :3], self.v[:, :3])
-        return pose, twist
-
-    def tracking_state(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pose and arm-driven twist at the policy's internal tracking point, for observations and rewards."""
-        if self.tracked_point == "tip":
-            return self.tip_state()
-        pose, jacobian = self.kinematics.pose_jacobian(self.q, self.tracked_point)
-        twist = torch.einsum("nij,nj->ni", jacobian[:, :, :3], self.v[:, :3])
-        return pose, twist
-
-    def observe(self, command: torch.Tensor) -> torch.Tensor:
-        """Build causal policy observations; command is [m/s, m/s, rad/s]."""
-        from .observations import assemble_observation
-
-        # Model history ends at the previous step's input velocity. Prepend the current velocity.
-        history_v = torch.cat(
-            (self.v[:, None], self.model.v_history[:, :-1] * self.speed_scale[:, None]), dim=1
-        )
-        return assemble_observation(
-            self.q,
-            history_v,
-            self.u_cmd_history,
-            self.model.source.u_stride,
-            self.kinematics,
-            command,
-            self.tracked_point,
-        )
-
-    def contract(self) -> dict:
-        """Describe all runtime assumptions needed to interpret a checkpoint."""
         return {
-            "version": CONTRACT_VERSION,
-            "settings": asdict(self.settings),
-            "policy_hz": self.settings.policy_hz,
-            "model_path": portable_path(self.model.path),
-            "model_files": model_fingerprint(self.model.path),
-            **(
-                {"extra_model_paths": [portable_path(path) for path in self.model.paths[1:]]}
-                if isinstance(self.model, MixedModelBatch)
-                else {}
-            ),
-            "asset_path": portable_path(self.kinematics.path),
-            "asset_sha256": sha256(self.kinematics.path),
-            "joint_names": JOINT_NAMES,
-            "tip_path": "/excavator/bucket/ee_tip",
-            "command_frame": "lower_carriage_XZ_pitch_about_positive_Y",
-            "tracked_twist": "arm_joints_only",
-            "action_transform": "tanh",
-            "observation_dim": self.observe(self.u * 0).shape[1],
-            "observation_fields": [field.replace("tip", self.tracked_point) for field in OBSERVATION_FIELDS],
-            "tracked_point": self.tracked_point,
+            "q": q.clone(),
+            "v": torch.zeros_like(q),
+            "v_model": torch.zeros_like(q),
+            "v_history": torch.zeros(n, self.v_taps, 4, device=device),
+            "u_history": torch.zeros(n, self.u_taps, 3, device=device),
+            "command_history": torch.zeros(n, self.u_taps, 3, device=device),
+            "valve_gain": 1 + spread(disturb.valve_gain, 3),
+            "valve_offset": spread(disturb.valve_offset, 3),
+            "kick_size": torch.full((n, 1), disturb.kicks, device=device),
+            "kick": torch.zeros(n, 3, device=device),
+            "joint_speed": torch.nn.functional.pad(1 + spread(disturb.joint_speed, 3), (0, 1), value=1.0),
+            "valve_delay": delay(disturb.valve_delay_s),
+            # What the sensors report; the newest rows have not arrived yet on machines with a sensor delay.
+            "q_measured": q[:, None].expand(n, MAX_DELAY + 1, 4).clone(),
+            "v_measured": torch.zeros(n, self.v_taps + MAX_DELAY, 4, device=device),
+            "sensor_delay": delay(disturb.sensor_delay_s),
+            "gyro_bias": spread(disturb.gyro_bias, 4),
+            "gyro_noise": torch.full((n, 1), disturb.gyro_noise, device=device),
+            "angle_bias": spread(disturb.angle_bias, 4),
+            "failed": torch.zeros(n, dtype=torch.bool, device=device),
         }
 
+    def tick(self, s: dict[str, torch.Tensor], u: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Advance 0.01 s with valve commands u [N, 3]. ``failed`` latches end stops and non-finite predictions."""
+        rows = torch.arange(len(u), device=u.device)
+        commands = push(s["command_history"], u)
+        valves = (s["valve_gain"] * commands[rows, s["valve_delay"]] + s["valve_offset"]).clamp(-1, 1)
+        u_history = push(s["u_history"], valves)
+        v_history = push(s["v_history"], s["v_model"])
+        x = torch.cat((s["q"], v_history.flatten(1), u_history[:, :: self.u_stride].flatten(1)), dim=1)
+        v_model = s["v_model"] + self.net((x - self.x_mean) / self.x_std) * self.y_std + self.y_mean
+        finite = torch.isfinite(v_model).all(1, keepdim=True)
+        v_model = torch.where(finite, v_model, 0.0)
+        kick = KICK_MEMORY * s["kick"] + (1 - KICK_MEMORY**2) ** 0.5 * torch.randn_like(s["kick"])
+        moving = (v_model[:, :3].abs() / (0.05 * self.full_speed)).clamp_max(1)
+        kicks = s["kick_size"] * self.full_speed * moving * kick
+        v_model = v_model + torch.nn.functional.pad(kicks, (0, 1))
+        free = s["q"] + DT * v_model * s["joint_speed"]
+        q = torch.minimum(torch.maximum(free, self.kin.limits[:, 0]), self.kin.limits[:, 1])
+        v_model = torch.where(q == free, v_model, 0.0)
+        v = v_model * s["joint_speed"]
+        # One gyro per link: the errors of neighbouring joints are correlated.
+        link = s["gyro_bias"] + s["gyro_noise"] * torch.randn_like(v)
+        error = torch.cat((link[:, 1:] - link[:, :-1], link[:, :1]), dim=1)
+        return {
+            **s,
+            "q": q,
+            "v": v,
+            "v_model": v_model,
+            "v_history": v_history,
+            "u_history": u_history,
+            "kick": kick,
+            "command_history": commands,
+            "q_measured": push(s["q_measured"], q + s["angle_bias"]),
+            "v_measured": push(s["v_measured"], v + error),
+            "failed": s["failed"] | (q != free)[:, :3].any(1) | ~finite[:, 0],
+        }
 
-@torch.no_grad()
-def measure_joint_speed_limits(
-    model: str | Path, kinematics, poses: torch.Tensor, settings: ControllerSettings | None = None
-) -> torch.Tensor:
-    """Median steady joint speed [rad/s] at full valve opening, shape [3, 2] = (negative, positive) per joint.
+    def measure(self, s: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Latest received joint angles [N, 4] and every second rate sample of the last 0.4 s [N, 21, 4]."""
+        rows = torch.arange(len(s["q"]), device=self.device)
+        taps = s["sensor_delay"][:, None] + torch.arange(0, self.v_taps, 2, device=self.device)
+        return s["q_measured"][rows, s["sensor_delay"]], s["v_measured"][rows[:, None], taps]
 
-    Measured on the nominal actuator model from ``poses`` [rad], so it reflects hydraulic flow saturation (e.g. a
-    slow boom-down) rather than valve saturation.
-    """
-    count, device = len(poses), poses.device
-    limits = torch.zeros(3, 2, device=device)
-    plant = HydraulicPlant(model, kinematics, count, str(device), settings)
-    ids = torch.arange(count, device=device)
-    for joint in range(3):
-        for column, sign in enumerate((-1.0, 1.0)):
-            plant.reset(ids, poses)
-            action = torch.zeros(count, 3, device=device)
-            action[:, joint] = sign * 5.0
-            plant.begin_action(action)
-            speeds = []
-            for step in range(80):
-                plant.step()
-                if step >= 40:
-                    speeds.append(plant.v[:, joint].abs())
-            limits[joint, column] = torch.stack(speeds).mean(0).median()
-    return limits
+    def observe(self, q, rates, command_history, reference, gap, ahead) -> torch.Tensor:
+        """Policy inputs from measured state, sent valve commands and the reference motion of the pivot.
 
+        Args:
+            q: Joint angles [rad], shape [N, 4].
+            rates: Joint rates [rad/s] every 20 ms, newest first, shape [N, 21, 4].
+            command_history: Sent valve commands every 10 ms, newest first, shape [N, 61, 3].
+            reference: Admitted reference twist [m/s, m/s, rad/s], shape [N, 3].
+            gap: Reference pose minus measured pose [m, m, rad], shape [N, 3].
+            ahead: Reference twist at the lookahead times minus now, shape [N, L, 3]; zeros hold the reference.
+        """
+        pose, twist = self.kin.twist(q, rates[:, 0], "pivot")
+        sent = command_history[:, :: self.u_stride]
+        angle = pose[:, 2:]
+        parts = (q, rates.flatten(1), sent.flatten(1), pose[:, :2], angle.sin(), angle.cos())
+        return torch.cat((*parts, twist, reference, gap, ahead.flatten(1)), dim=1)
 
-def wrap_angle(value: torch.Tensor) -> torch.Tensor:
-    """Wrap angles [rad] to [-pi, pi]."""
-    return torch.atan2(torch.sin(value), torch.cos(value))
+    def covered_poses(self, margin: float) -> torch.Tensor:
+        """Valid joint poses [N, 4] rad the actuator network has motion data for, spread evenly."""
+        path = self.path / "poses.npy"
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} is missing; training.train_booms writes it")
+        poses = torch.from_numpy(np.load(path)).to(self.device)
+        return poses[self.kin.valid(poses, margin)]
+
+    @torch.no_grad()
+    def _joint_speeds(self, count: int = 256) -> torch.Tensor:
+        """Median steady speeds over random poses."""
+        generator = torch.Generator().manual_seed(0)
+        poses = self.kin.sample_poses(count, generator=generator)
+        valves = torch.tensor([[-1.0, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1]])
+        s = self.reset(poses.repeat(6, 1))
+        u = valves.to(self.device).repeat_interleave(count, 0)
+        total = torch.zeros(6 * count, 4, device=self.device)
+        for k in range(80):
+            s = self.tick(s, u)
+            total += s["v"].abs() * (k >= 40)
+        speed = (total[:, :3] * u.abs()).sum(1) / 40
+        return speed.reshape(3, 2, count).median(-1).values

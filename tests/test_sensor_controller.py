@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
-from hydraulic_controller.observations import SensorController, SensorSettings
+from hydraulic_controller_v1.observations import SensorController, SensorSettings
 
 
 class Recorder:

@@ -1,536 +1,218 @@
-"""Deterministic free-space benchmark for a trained hydraulic controller.
+"""Constant-speed circles: how evenly, how accurately and with how much valve motion does a controller move?
 
-Two families of tests, each under nominal and perturbed valves:
-
-* **Held commands** — ramp to a constant tip velocity, reverse, then stop. Reports the steady-state speed ratio,
-  velocity error, cross-track motion, stopping residual and joint drift while holding.
-* **Trajectories** — circles and straight lines with quintic time scaling and a proportional position loop,
-  as in Egli & Hutter (RA-L 2022, Table V): mean/max position error, orientation error and eta = e_max / v_max.
-
-Valve statistics (per-policy-step change, saturation) are reported for every test, because a policy that chatters
-drives the actuator model far outside its training data and its simulated accuracy is then meaningless.
+The reference runs around a circle at constant speed with the bucket angle held. Every speed is tested at several
+places, in both directions, on the nominal machine and on machines with randomly drawn disturbances. Sensor noise is
+always on.
 """
 
 from __future__ import annotations
 
-import csv
 import json
 import math
-import statistics
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import torch
 
-from .core import HydraulicPlant, measure_joint_speed_limits, sha256, wrap_angle
-from .kinematics import ExcavatorKinematics
-from .policy import ControllerPolicy
-from .trajectory import quintic
-
-PLANTS = {
-    "nominal": {"gain": 1.0, "offset": 0.0, "delay": 0, "speed": 1.0},
-    "slow_valves": {"gain": 0.9, "offset": -0.02, "delay": 2, "speed": 1.0},
-    "fast_valves": {"gain": 1.1, "offset": 0.02, "delay": 0, "speed": 1.0},
-    # Beyond valve perturbations: the measured model-vs-machine speed spread (p10/p90 about 0.8/1.3).
-    "machine_20pct_slower": {"gain": 1.0, "offset": 0.0, "delay": 1, "speed": 0.8},
-    "machine_30pct_faster": {"gain": 1.0, "offset": 0.0, "delay": 1, "speed": 1.3},
-}
+from .core import DT, NOMINAL, Disturbances
+from .kinematics import ACCELERATION, pivot_joint_rates, wrap_angle
 
 
 @dataclass(frozen=True)
-class BenchmarkConfig:
-    """Speeds [mm/s], durations [s] and geometry [m] of the benchmark."""
-
-    held_speeds_mm_s: tuple[float, ...] = (10, 20, 40, 60, 80, 100, 120)
-    leg_s: float = 2.2
-    stop_s: float = 2.6
-    trajectory_speeds_mm_s: tuple[float, ...] = (10, 20, 40, 60)
-    circle_radius: float = 0.05
-    line_length: float = 0.15
-    kp: float = 3.0
-    kp_angle: float = 3.0
-    linear_accel: float = 0.25
-    poses: int = 8
-    plants: tuple[str, ...] = tuple(PLANTS)
+class BenchmarkCfg:
+    speeds_mm_s: tuple[float, ...] = (5, 10, 15, 20, 30, 40, 50, 60, 80, 100)
+    radius: float = 0.05  # [m]
+    places: int = 16
+    seconds: float = 9.0
+    settle_s: float = 2.0
+    seed: int = 7
 
 
-def benchmark_poses(kin: ExcavatorKinematics, count: int, clearance: float = 0.09) -> torch.Tensor:
-    """Deterministic valid poses whose surroundings (+/- clearance in X and Z) are reachable at fixed bucket angle."""
-    generator = torch.Generator(device="cpu").manual_seed(7)
-    lo, hi = kin.limits[:3, 0].cpu() + 0.25, kin.limits[:3, 1].cpu() - 0.25
-    chosen = []
-    offsets = torch.tensor([[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) * clearance
-    for _ in range(4000):
-        q = torch.zeros(1, 4)
-        q[0, :3] = lo + (hi - lo) * torch.rand(3, generator=generator)
-        q = q.to(kin.device)
-        if not bool(kin.valid(q, 0.1)[0]):
-            continue
-        pose, _ = kin.pose_jacobian(q)
-        targets = pose.repeat(len(offsets), 1)
-        targets[:, :2] += offsets.to(kin.device)
-        _, reached = kin.inverse(targets, q)
-        if bool(reached.all()):
-            chosen.append(q[0])
-        if len(chosen) == count:
-            return torch.stack(chosen)
-    raise RuntimeError(f"Found only {len(chosen)} benchmark poses")
+METRICS = {
+    "ripple_pct": "RMS deviation of the speed along the path from the requested speed, % of it",
+    "accel_mm_s2": "RMS change of the velocity error over 50 ms",
+    "speed_ratio": "mean speed along the path / requested speed",
+    "path_rms_mm": "RMS distance to the circle",
+    "path_max_mm": "largest distance to the circle",
+    "travel_per_s": "summed valve travel, full strokes per second",
+    "reversals_per_s": "valve direction changes larger than 0.02, summed over valves",
+    "pitch_max_deg": "largest bucket angle error",
+    "failed": "share of runs that hit an end stop or collided",
+}
+# One number to rank controllers: smooth motion first, then position, valve travel and bucket angle. 1.0 = 10 %
+# ripple, 50 mm/s^2, 4 mm, 0.5 strokes/s and 3 degrees at every speed; failures cost 10.
+SCORE = {
+    "ripple_pct": 0.35 / 10,
+    "accel_mm_s2": 0.15 / 50,
+    "path_rms_mm": 0.2 / 4,
+    "travel_per_s": 0.2 / 0.5,
+    "pitch_max_deg": 0.1 / 3,
+    "failed": 10.0,
+}
 
 
-class _Rollout:
-    """Closed-loop simulation of one batch with the deployment loop: governor, policy, zero-order hold."""
-
-    def __init__(self, policy: ControllerPolicy, kin, starts: torch.Tensor, plant_name: str):
-        self.policy, self.kin = policy, kin
-        self.settings = policy.settings
-        self.count = len(starts)
-        self.plant = HydraulicPlant(
-            policy.model_path,
-            kin,
-            self.count,
-            str(starts.device),
-            self.settings,
-            tracked_point=policy.tracked_point,
-        )
-        self.plant.reset(torch.arange(self.count, device=starts.device), starts)
-        perturbation = PLANTS[plant_name]
-        self.plant.valve_gain.fill_(perturbation["gain"])
-        self.plant.valve_offset.fill_(perturbation["offset"])
-        self.plant.action_delay.fill_(perturbation["delay"])
-        self.plant.speed_scale[:, :3] = perturbation["speed"]
-        self.governor = policy.governor(kin)
-        self.command = torch.zeros(self.count, 3, device=starts.device)
-        self.intervention = torch.zeros(self.count, device=starts.device)
-
-    def run(self, seconds: float, requested_fn, feedforward_fn=None):
-        """Advance; ``requested_fn(t, pose, twist)`` uses the bucket edge and is evaluated at the policy rate.
-
-        ``feedforward_fn(t)`` [N, 3] also uses the edge and feeds lookahead checkpoints. Requests are converted
-        before the internal governor; returned 100 Hz pose, twist and command logs always describe the edge.
-        """
-        logs = {key: [] for key in ("pose", "twist", "u", "command", "intervention", "q")}
-        du, previous = [], self.plant.u_cmd.clone()
-        limit = torch.zeros(self.count, dtype=torch.bool, device=self.plant.q.device)
-        for step in range(int(round(seconds / self.settings.dt))):
-            if step % self.settings.decimation == 0:
-                pose, twist = self.plant.tip_state()
-                requested = requested_fn(step * self.settings.dt, pose, twist)
-                requested = self.policy.to_tracking_twist(self.kin, self.plant.q, requested)
-                self.command, self.intervention = self.governor(self.plant.q, self.plant.v, requested)
-                ahead = None
-                if feedforward_fn is not None:
-                    ahead = self.policy.future(
-                        lambda tick: self.policy.to_tracking_twist(
-                            self.kin, self.plant.q, feedforward_fn(tick * self.settings.dt)
-                        ),
-                        step,
-                        self.settings.decimation,
-                    )
-                self.plant.begin_action(self.policy(self.plant.observe(self.command), ahead))
-                du.append((self.plant.u_cmd - previous).abs())
-                previous = self.plant.u_cmd.clone()
-            self.plant.step()
-            limit |= self.plant.limit_hit
-            pose, twist = self.plant.tip_state()
-            for key, value in (
-                ("pose", pose),
-                ("twist", twist),
-                ("u", self.plant.u_cmd.clone()),
-                ("command", self.policy.to_tip_twist(self.kin, self.plant.q, self.command)),
-                ("intervention", self.intervention),
-                ("q", self.plant.q.clone()),
-            ):
-                logs[key].append(value)
-        logs = {key: torch.stack(value) for key, value in logs.items()}
-        logs["du"] = torch.stack(du)
-        failed = self.plant.invalid | limit | self.kin.colliding(self.plant.q)
-        logs["failed"] = failed
-        return logs
+def circles(plant, cfg: BenchmarkCfg):
+    """Centers and joint poses of fixed circles, reachable all the way around, where the model has motion data."""
+    kin, generator = plant.kin, torch.Generator().manual_seed(cfg.seed)
+    poses = plant.covered_poses(0.15)
+    poses = poses[torch.randperm(len(poses), generator=generator)[:600].to(poses.device)]
+    centers, _ = kin.pose_jacobian(poses)
+    angle = torch.arange(12, device=kin.device) * math.tau / 12
+    ring = torch.stack((angle.cos(), angle.sin(), 0 * angle), 1) * (cfg.radius + 0.01)
+    targets = (centers[:, None] + ring).reshape(-1, 3)
+    _, reached = kin.inverse(targets, poses.repeat_interleave(12, 0))
+    good = reached.reshape(-1, 12).all(1).nonzero().flatten()[: cfg.places]
+    if len(good) < cfg.places:
+        raise RuntimeError(f"Only {len(good)} reachable circles")
+    return centers[good], poses[good]
 
 
-def _valve_stats(logs) -> dict[str, torch.Tensor]:
-    """Per-environment valve-command statistics: change per policy step and saturation."""
-    du = logs["du"].permute(1, 0, 2).reshape(logs["du"].shape[1], -1)
-    return {
-        "du_p50": du.median(dim=1).values,
-        "du_p99": torch.quantile(du, 0.99, dim=1),
-        "du_gt_0p1_fraction": (du > 0.1).float().mean(1),
-        "saturation_fraction": (logs["u"].abs() > 0.98).float().mean((0, 2)),
+@torch.no_grad()
+def run(
+    controller, disturbances: Disturbances, cfg: BenchmarkCfg = BenchmarkCfg(), keep: bool = False
+) -> list[dict]:
+    """Per-run metrics for every speed x place x direction; ``keep`` also returns the traces."""
+    plant, kin, device = controller.plant, controller.plant.kin, controller.plant.device
+    centers, seeds = circles(plant, cfg)
+    speeds = torch.tensor(cfg.speeds_mm_s, device=device) / 1000
+    index = torch.cartesian_prod(
+        torch.arange(len(speeds)), torch.arange(cfg.places), torch.tensor([0, 1])
+    ).to(device)
+    speed, center, turn = speeds[index[:, 0]], centers[index[:, 1]], 1.0 - 2 * index[:, 2]
+    phase = index[:, 1] * math.tau * 0.618
+
+    def reference(t: float):
+        """Pose [N, 3] and twist [N, 3] at time t, accelerating from rest along the circle."""
+        ramp = speed / ACCELERATION
+        now = torch.full_like(speed, t)
+        rate = speed * (now / ramp).clamp_max(1)
+        path = torch.where(now < ramp, 0.5 * ACCELERATION * now.square(), speed * (now - ramp / 2))
+        a = phase + turn * path / cfg.radius
+        out = torch.stack((a.cos(), a.sin(), 0 * a), 1)
+        along = turn[:, None] * torch.stack((-a.sin(), a.cos(), 0 * a), 1)
+        return center + cfg.radius * out, rate[:, None] * along
+
+    ticks = round(cfg.seconds / DT)
+    q, ok = kin.inverse(reference(0.0)[0], seeds[index[:, 1]], 60)
+    # Joint angles along the way, for joint-space controllers and to tell which runs the arm is fast enough for.
+    q_refs, need = [q], torch.zeros(len(q), device=device)
+    for k in range(ticks):
+        pose, twist = reference(k * DT)
+        q_refs.append(kin.inverse(pose, q_refs[-1], 2)[0])
+        rates = pivot_joint_rates(kin.pose_jacobian(q_refs[-1], "pivot")[1], twist)
+        limits = torch.where(rates < 0, controller.joint_speeds[:, 0], controller.joint_speeds[:, 1])
+        need = torch.maximum(need, (rates.abs() / limits).amax(1))
+
+    with torch.random.fork_rng(devices=[device] if device != "cpu" else []):
+        torch.manual_seed(cfg.seed)
+        s = plant.reset(q, disturbances)
+        u = torch.zeros(len(q), 3, device=device)
+        poses, twists, refs, valves = [], [], [], []
+        failed = ~ok
+        for k in range(ticks):
+            pose_ref, twist_ref = reference(k * DT)
+            if k % controller.decimation == 0:
+                pose, _ = kin.pose_jacobian(plant.measure(s)[0])
+                gap = torch.cat((pose_ref[:, :2] - pose[:, :2], wrap_angle(pose_ref[:, 2:] - pose[:, 2:])), 1)
+                ahead = [reference(k * DT + t)[1] - twist_ref for t in controller.lookahead_s]
+                u = controller(s, twist_ref, gap, torch.stack(ahead, 1), q_ref=q_refs[k][:, :3])
+            s = plant.tick(s, u)
+            failed = failed | s["failed"] | kin.colliding(s["q"])
+            pose, twist = kin.twist(s["q"], s["v"])
+            for log, value in zip((poses, twists, refs, valves), (pose, twist, twist_ref, u)):
+                log.append(value)
+    pose, twist, ref, u = (torch.stack(x)[round(cfg.settle_s / DT) :] for x in (poses, twists, refs, valves))
+    seconds = len(u) * DT
+    along = (twist[..., :2] * ref[..., :2]).sum(-1) / speed
+    error = twist[..., :2] - ref[..., :2]
+    distance = (pose[..., :2] - center[:, :2]).norm(dim=-1) - cfg.radius
+    values = {
+        "ripple_pct": 100 * (along / speed - 1).square().mean(0).sqrt(),
+        "accel_mm_s2": 1000 * ((error[5:] - error[:-5]).norm(dim=-1) / 0.05).square().mean(0).sqrt(),
+        "speed_ratio": along.mean(0) / speed,
+        "path_rms_mm": 1000 * distance.square().mean(0).sqrt(),
+        "path_max_mm": 1000 * distance.abs().amax(0),
+        "travel_per_s": u.diff(dim=0).abs().sum((0, 2)) / seconds,
+        "reversals_per_s": _reversals(u) / seconds,
+        "pitch_max_deg": wrap_angle(pose[..., 2] - center[:, 2]).abs().amax(0).rad2deg(),
+        "failed": failed.float(),
+        "need": need,
     }
-
-
-def feasible_twist(kin, q: torch.Tensor, twist: torch.Tensor, limits: torch.Tensor, margin: float = 0.85):
-    """Whether +/- the planar twist [m/s, m/s, rad/s] needs joint rates within ``margin`` of the speed limits."""
-    _, jacobian = kin.pose_jacobian(q)
-    rates = torch.linalg.solve(jacobian[:, :, :3], twist[:, :, None]).squeeze(-1).abs()
-    slowest = limits.min(dim=1).values
-    return (rates <= margin * slowest).all(dim=1)
-
-
-def run_held(policy, kin, poses, plant_name: str, cfg: BenchmarkConfig, limits: torch.Tensor) -> list[dict]:
-    """Ramp to +v, reverse to -v, then stop, along 8 directions from every pose."""
-    device = poses.device
-    angles = torch.arange(8, device=device) * math.pi / 4
-    directions = torch.stack((angles.cos(), angles.sin()), dim=1)
-    rows = []
-    dt = policy.settings.dt
-    for speed_mm_s in cfg.held_speeds_mm_s:
-        speed = speed_mm_s / 1000
-        starts = poses.repeat_interleave(len(directions), 0)
-        dirs = directions.repeat(len(poses), 1)
-        rollout = _Rollout(policy, kin, starts, plant_name)
-        requested = torch.zeros(len(starts), 3, device=device)
-
-        def goal(t):
-            return speed if t < cfg.leg_s else (-speed if t < 2 * cfg.leg_s else 0.0)
-
-        def reference(t, pose, twist):
-            current = (requested[:, :2] * dirs).sum(1)
-            step = cfg.linear_accel * policy.settings.policy_dt
-            current = current + (goal(t) - current).clamp(-step, step)
-            requested[:, :2] = current[:, None] * dirs
-            return requested.clone()
-
-        def feedforward(t):
-            # The same slew run from rest; the reference's ramps start and end on policy ticks.
-            pdt = policy.settings.policy_dt
-            current = 0.0
-            for i in range(round(t / pdt) + 1):
-                current += max(-cfg.linear_accel * pdt, min(cfg.linear_accel * pdt, goal(i * pdt) - current))
-            out = torch.zeros(len(starts), 3, device=device)
-            out[:, :2] = current * dirs
-            return out
-
-        logs = rollout.run(
-            2 * cfg.leg_s + cfg.stop_s, reference, feedforward if policy.lookahead_steps else None
-        )
-        twist = logs["twist"][:, :, :2]
-        along = (twist * dirs).sum(-1)
-        cross = twist[..., 0] * -dirs[:, 1] + twist[..., 1] * dirs[:, 0]
-        steady = [slice(int((cfg.leg_s - 1.0) / dt), int(cfg.leg_s / dt))]
-        steady.append(slice(int((2 * cfg.leg_s - 1.0) / dt), int(2 * cfg.leg_s / dt)))
-        gain = (along[steady[0]].mean(0) / speed - along[steady[1]].mean(0) / speed) / 2
-        error = torch.cat([(twist[s] - logs["command"][s, :, :2]).norm(dim=-1) for s in steady])
-        cross_mm_s = torch.cat([cross[s].abs() for s in steady]).mean(0) * 1000
-        hold = slice(int((2 * cfg.leg_s + 1.0) / dt), None)
-        residual = twist[hold].norm(dim=-1).square().mean(0).sqrt() * 1000
-        drift = (logs["q"][-1, :, :3] - logs["q"][hold.start, :, :3]).abs().amax(1) * 180 / math.pi
-        governed = logs["intervention"][: int(2 * cfg.leg_s / dt)].mean(0)
-        valves = _valve_stats(logs)
-        feasible = feasible_twist(
-            kin, starts, torch.cat((dirs * speed, torch.zeros(len(starts), 1, device=device)), dim=1), limits
-        )
-        for i in range(len(starts)):
-            rows.append(
-                {
-                    "plant": plant_name,
-                    "speed_mm_s": speed_mm_s,
-                    "pose": i // len(directions),
-                    "feasible": bool(feasible[i]),
-                    "direction_deg": float(angles[i % len(directions)] * 180 / math.pi),
-                    "speed_ratio": float(gain[i]),
-                    "velocity_rmse_mm_s": float(error[:, i].square().mean().sqrt() * 1000),
-                    "cross_track_mm_s": float(cross_mm_s[i]),
-                    "stop_residual_mm_s": float(residual[i]),
-                    "hold_drift_deg": float(drift[i]),
-                    "governor_fraction": float(governed[i]),
-                    "failed": bool(logs["failed"][i]),
-                    **{key: float(value[i]) for key, value in valves.items()},
-                }
-            )
+    rows = [
+        {"speed_mm_s": cfg.speeds_mm_s[int(i)], "place": int(p), "clockwise": bool(d)}
+        | {key: float(value[n]) for key, value in values.items()}
+        for n, (i, p, d) in enumerate(index.tolist())
+    ]
+    if keep:
+        return rows, {"pose": pose, "twist": twist, "ref": ref, "u": u, "center": center, "need": need}
     return rows
 
 
-def run_trajectories(policy, kin, poses, plant_name: str, cfg: BenchmarkConfig, keep_trace: bool = False):
-    """Circles (both senses) and four straight lines per pose, with quintic time scaling and a P position loop."""
-    device = poses.device
-    count = len(poses)
-    shapes = ["circle_ccw", "circle_cw", "line_+x", "line_-x", "line_+z", "line_-z"]
-    rows, traces = [], {}
-    for speed_mm_s in cfg.trajectory_speeds_mm_s:
-        speed = speed_mm_s / 1000
-        starts = poses.repeat(len(shapes), 1)
-        rollout = _Rollout(policy, kin, starts, plant_name)
-        pose0, _ = kin.pose_jacobian(starts)
-        shape_id = torch.arange(len(shapes), device=device).repeat_interleave(count)
-        length = torch.where(shape_id < 2, 2 * math.pi * cfg.circle_radius, cfg.line_length)
-        duration = length / speed
-        total = float(duration.max()) + 1.0
-        sense = torch.where(shape_id == 1, -1.0, 1.0)
-        line_dir = torch.zeros(len(starts), 2, device=device)
-        line_dir[shape_id == 2, 0], line_dir[shape_id == 3, 0] = 1.0, -1.0
-        line_dir[shape_id == 4, 1], line_dir[shape_id == 5, 1] = 1.0, -1.0
-        center = pose0[:, :2].clone()
-        center[:, 0] -= cfg.circle_radius
+def _reversals(u: torch.Tensor, threshold: float = 0.02) -> torch.Tensor:
+    """Turning points of each valve signal [T, N, 3], ignoring wiggles below ``threshold``."""
+    extreme, heading = u[0].clone(), torch.zeros_like(u[0])
+    count = torch.zeros_like(u[0])
+    for value in u[1:]:
+        moved = value - extreme
+        turned = (moved.abs() > threshold) & (moved.sign() != heading)
+        count += turned & (heading != 0)
+        heading = torch.where(turned, moved.sign(), heading)
+        extreme = torch.where(turned | (moved * heading > 0), value, extreme)
+    return count.sum(1)
 
-        def path(t: float):
-            tau = (t / duration).clamp(0, 1)
-            s, s_dot = quintic(tau)
-            s_dot = s_dot / duration
-            distance, rate = s * length, s_dot * length
-            theta = sense * distance / cfg.circle_radius
-            circle_p = center + cfg.circle_radius * torch.stack((theta.cos(), theta.sin()), dim=1)
-            circle_v = (rate * sense)[:, None] * torch.stack((-theta.sin(), theta.cos()), dim=1)
-            line_p = pose0[:, :2] + distance[:, None] * line_dir
-            line_v = rate[:, None] * line_dir
-            is_circle = (shape_id < 2)[:, None]
-            return torch.where(is_circle, circle_p, line_p), torch.where(is_circle, circle_v, line_v)
 
-        def reference(t, pose, twist):
-            p_ref, v_ref = path(t)
-            requested = torch.zeros(len(starts), 3, device=device)
-            requested[:, :2] = v_ref + cfg.kp * (p_ref - pose[:, :2])
-            requested[:, 2] = cfg.kp_angle * wrap_angle(pose0[:, 2] - pose[:, 2])
-            return requested
-
-        def feedforward(t):
-            out = torch.zeros(len(starts), 3, device=device)
-            out[:, :2] = path(t)[1]
-            return out
-
-        logs = rollout.run(total, reference, feedforward)
-        steps = logs["pose"].shape[0]
-        times = torch.arange(steps, device=device) * policy.settings.dt
-        reference_p = torch.stack([path(float(t))[0] for t in times])
-        position_error = (logs["pose"][:, :, :2] - reference_p).norm(dim=-1)
-        # Distance to the path geometry, independent of timing: a slowed tip that stays on the path is not charged.
-        actual = logs["pose"][:, :, :2]
-        radial = ((actual - center).norm(dim=-1) - cfg.circle_radius).abs()
-        along = ((actual - pose0[:, :2]) * line_dir).sum(-1).clamp(0, cfg.line_length)
-        lateral = (actual - (pose0[:, :2] + along[..., None] * line_dir)).norm(dim=-1)
-        path_deviation = torch.where(shape_id < 2, radial, lateral)
-        orientation_error = wrap_angle(logs["pose"][:, :, 2] - pose0[:, 2]).abs()
-        active = times[:, None] <= duration[None, :]
-        valves = _valve_stats(logs)
-        for i in range(len(starts)):
-            mask = active[:, i]
-            e = position_error[mask, i]
-            v_max = float(logs["twist"][mask, i, :2].norm(dim=-1).max())
-            rows.append(
-                {
-                    "plant": plant_name,
-                    "shape": shapes[int(shape_id[i])],
-                    "speed_mm_s": speed_mm_s,
-                    "pose": i % count,
-                    "ep_avg_mm": float(e.mean() * 1000),
-                    "ep_max_mm": float(e.max() * 1000),
-                    "path_dev_avg_mm": float(path_deviation[mask, i].mean() * 1000),
-                    "path_dev_max_mm": float(path_deviation[mask, i].max() * 1000),
-                    "v_max_mm_s": v_max * 1000,
-                    "eo_avg_deg": float(orientation_error[mask, i].mean() * 180 / math.pi),
-                    "eo_max_deg": float(orientation_error[mask, i].max() * 180 / math.pi),
-                    "eta_s": float(e.max()) / max(v_max, 1e-6),
-                    "final_error_mm": float(position_error[-1, i] * 1000),
-                    "governor_fraction": float(logs["intervention"][mask, i].mean()),
-                    "failed": bool(logs["failed"][i]),
-                    **{key: float(value[i]) for key, value in valves.items()},
-                }
+def summarize(rows: list[dict]) -> list[dict]:
+    """Means per speed over the runs the arm is fast enough for (within 80 % of its full-valve joint speeds)."""
+    table = []
+    for speed in sorted({row["speed_mm_s"] for row in rows}):
+        every = [row for row in rows if row["speed_mm_s"] == speed]
+        used = [row for row in every if row["need"] <= 0.8]
+        if used:
+            means = {key: sum(row[key] for row in used) / len(used) for key in METRICS}
+            table.append(
+                {"speed_mm_s": speed, "runs": len(used), "reachable": len(used) / len(every)} | means
             )
-        if keep_trace:
-            traces[speed_mm_s] = {
-                "shape_id": shape_id.cpu(),
-                "actual": logs["pose"][:, :, :2].cpu(),
-                "reference": reference_p.cpu(),
-                "u": logs["u"].cpu(),
-            }
-    return rows, traces
+    return table
 
 
-def _median(rows, key):
-    values = [row[key] for row in rows if math.isfinite(row[key])]
-    return statistics.median(values) if values else float("nan")
+def score(table: list[dict]) -> float:
+    """Mean of :data:`SCORE` over speeds; lower is better."""
+    return sum(weight * row[key] for row in table for key, weight in SCORE.items()) / len(table)
 
 
-def summarize(held: list[dict], trajectories: list[dict]) -> dict:
-    """Median metrics per plant and speed, ignoring heavily governed or failed conditions."""
-    summary = {"held": [], "trajectory": []}
-    for plant in sorted({row["plant"] for row in held}):
-        for speed in sorted({row["speed_mm_s"] for row in held}):
-            rows = [r for r in held if r["plant"] == plant and r["speed_mm_s"] == speed]
-            usable = [
-                r for r in rows if not r["failed"] and r["governor_fraction"] < 0.1 and r["feasible"]
-            ] or rows
-            summary["held"].append(
-                {"plant": plant, "speed_mm_s": speed, "conditions": len(rows), "usable": len(usable)}
-                | {
-                    key: _median(usable, key)
-                    for key in (
-                        "speed_ratio",
-                        "velocity_rmse_mm_s",
-                        "cross_track_mm_s",
-                        "stop_residual_mm_s",
-                        "hold_drift_deg",
-                        "du_p50",
-                        "du_p99",
-                        "saturation_fraction",
-                    )
-                }
-                | {"failures": sum(r["failed"] for r in rows)}
-            )
-    for plant in sorted({row["plant"] for row in trajectories}):
-        for speed in sorted({row["speed_mm_s"] for row in trajectories}):
-            rows = [r for r in trajectories if r["plant"] == plant and r["speed_mm_s"] == speed]
-            usable = [r for r in rows if not r["failed"] and r["governor_fraction"] < 0.1] or rows
-            summary["trajectory"].append(
-                {"plant": plant, "speed_mm_s": speed, "conditions": len(rows), "usable": len(usable)}
-                | {
-                    key: _median(usable, key)
-                    for key in (
-                        "ep_avg_mm",
-                        "ep_max_mm",
-                        "path_dev_avg_mm",
-                        "path_dev_max_mm",
-                        "v_max_mm_s",
-                        "eo_avg_deg",
-                        "eo_max_deg",
-                        "eta_s",
-                    )
-                }
-                | {
-                    "ep_max_p90_mm": sorted(r["ep_max_mm"] for r in usable)[int(0.9 * (len(usable) - 1))],
-                    "failures": sum(r["failed"] for r in rows),
-                }
-            )
-    return summary
+def smooth_range(table: list[dict], tolerance: float = 1.5) -> tuple[float, float] | None:
+    """Slowest and fastest speed [mm/s] of the longest run of speeds with nearly the least ripple of all speeds."""
+    usable = [row for row in table if row["reachable"] >= 0.25 and row["failed"] == 0]
+    if not usable:
+        return None
+    limit = tolerance * min(row["ripple_pct"] for row in usable)
+    best, current = [], []
+    for row in table:
+        current = [*current, row["speed_mm_s"]] if row in usable and row["ripple_pct"] <= limit else []
+        best = max(best, current, key=len)
+    return best[0], best[-1]
 
 
-def recommend_speed(summary: dict, max_error_mm: float = 10.0) -> float:
-    """Fastest trajectory speed whose nominal and perturbed median max error stays within ``max_error_mm``."""
-    speeds = sorted({row["speed_mm_s"] for row in summary["trajectory"]})
-    good = [
-        speed
-        for speed in speeds
-        if all(
-            row["ep_max_mm"] <= max_error_mm and row["failures"] == 0
-            for row in summary["trajectory"]
-            if row["speed_mm_s"] == speed
-        )
-    ]
-    return max(good) if good else min(speeds)
+def evaluate(controller, cfg: BenchmarkCfg = BenchmarkCfg()) -> dict:
+    """Benchmark on the nominal and on disturbed machines; ``score`` averages both."""
+    noise_only = replace(NOMINAL, gyro_noise=Disturbances().gyro_noise)
+    tables = {"nominal": summarize(run(controller, noise_only, cfg))}
+    tables["disturbed"] = summarize(run(controller, Disturbances(), cfg))
+    return {
+        "score": sum(score(table) for table in tables.values()) / len(tables),
+        "smooth_range_mm_s": smooth_range(tables["disturbed"]),
+        "config": asdict(cfg),
+        "tables": tables,
+    }
 
 
-def _write_csv(path: Path, rows: list[dict]) -> None:
-    with path.open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+def format_table(table: list[dict]) -> str:
+    keys = ["speed_mm_s", "runs", *METRICS]
+    lines = ["  ".join(f"{key[:11]:>11}" for key in keys)]
+    lines += ["  ".join(f"{row[key]:>11.3g}" for key in keys) for row in table]
+    return "\n".join(lines)
 
 
-def _plot(path: Path, summary: dict, traces: dict, trajectories: list[dict], circle_radius: float) -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    figure, axes = plt.subplots(2, 4, figsize=(20, 8.5), constrained_layout=True)
-    panels = (
-        (axes[0, 0], "held", "speed_ratio", "Steady speed ratio (1 = perfect)"),
-        (axes[0, 1], "held", "velocity_rmse_mm_s", "Steady velocity RMSE [mm/s]"),
-        (axes[0, 2], "held", "du_p99", "Valve change per policy step, p99"),
-        (axes[1, 0], "trajectory", "ep_avg_mm", "Trajectory mean position error [mm]"),
-        (axes[1, 1], "trajectory", "ep_max_mm", "Trajectory max position error [mm]"),
-    )
-    for axis, family, key, label in panels:
-        for plant in sorted({row["plant"] for row in summary[family]}):
-            rows = [row for row in summary[family] if row["plant"] == plant]
-            axis.plot([r["speed_mm_s"] for r in rows], [r[key] for r in rows], marker="o", label=plant)
-        axis.set(xlabel="Speed [mm/s]", ylabel=label)
-        axis.grid(alpha=0.25)
-    axes[0, 0].axhline(1.0, color="black", linewidth=0.8)
-    axes[0, 0].legend()
-
-    # Valves behave differently per direction, so circles are always shown for both senses.
-    senses = (("circle_ccw", "counterclockwise", "tab:blue"), ("circle_cw", "clockwise", "tab:orange"))
-    axis = axes[0, 3]
-    nominal = [row for row in trajectories if row["plant"] == "nominal" and not row["failed"]]
-    for shape, label, color in senses:
-        speeds = sorted({row["speed_mm_s"] for row in nominal})
-        values = [
-            [row["path_dev_max_mm"] for row in nominal if row["shape"] == shape and row["speed_mm_s"] == s]
-            for s in speeds
-        ]
-        axis.plot(
-            speeds, [statistics.median(v) for v in values], marker="o", color=color, label=f"{label}, median"
-        )
-        axis.plot(
-            speeds,
-            [max(v) for v in values],
-            marker="x",
-            linestyle="--",
-            color=color,
-            label=f"{label}, worst pose",
-        )
-    axis.set(
-        xlabel="Speed [mm/s]", ylabel="Circle radius error, max [mm]", title="Nominal circles by direction"
-    )
-    axis.legend()
-    axis.grid(alpha=0.25)
-    if traces:
-        speed = sorted(traces)[len(traces) // 2]
-        trace = traces[speed]
-        theta = torch.linspace(0, 2 * math.pi, 200)
-        radius_mm = 1000 * circle_radius
-        for axis, (shape, label, _) in zip(axes[1, 2:], senses):
-            shape_index = 0 if shape == "circle_ccw" else 1
-            for index in torch.nonzero(trace["shape_id"] == shape_index).flatten().tolist():
-                center = trace["reference"][0, index] - torch.tensor([circle_radius, 0.0])
-                axis.plot(*(1000 * (trace["actual"][:, index] - center)).T, linewidth=1.0)
-            axis.plot(
-                radius_mm * theta.cos(), radius_mm * theta.sin(), color="black", linestyle="--", linewidth=1
-            )
-            axis.set(
-                title=f"Nominal {label} circles at {speed:g} mm/s, all poses",
-                xlabel="X from center [mm]",
-                ylabel="Z from center [mm]",
-            )
-            axis.set_aspect("equal", adjustable="datalim")
-            axis.grid(alpha=0.25)
-    figure.suptitle("Hydraulic tip-velocity controller benchmark")
-    figure.savefig(path, dpi=150)
-    plt.close(figure)
-
-
-def run_benchmark(
-    checkpoint: str | Path, output: str | Path, device: str = "cuda:0", cfg: BenchmarkConfig | None = None
-) -> Path:
-    """Run held and trajectory tests for every plant variant and write CSV, JSON and a figure."""
-    cfg = cfg or BenchmarkConfig()
-    output = Path(output).resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    policy = ControllerPolicy(checkpoint, device)
-    kin = ExcavatorKinematics(policy.asset_path, device)
-    kin.build_collision_grid()
-    poses = benchmark_poses(kin, cfg.poses)
-    limits = measure_joint_speed_limits(policy.model_path, kin, poses, policy.settings)
-    print(
-        f"[benchmark] full-valve joint speeds [deg/s] (retract, extend): {(limits * 180 / math.pi).tolist()}"
-    )
-    held, trajectories, traces = [], [], {}
-    for plant in cfg.plants:
-        held += run_held(policy, kin, poses, plant, cfg, limits)
-        rows, plant_traces = run_trajectories(policy, kin, poses, plant, cfg, keep_trace=plant == "nominal")
-        trajectories += rows
-        traces = plant_traces or traces
-        print(f"[benchmark] finished plant '{plant}'")
-    summary = summarize(held, trajectories)
-    _write_csv(output / "held_results.csv", held)
-    _write_csv(output / "trajectory_results.csv", trajectories)
-    _plot(output / "benchmark.png", summary, traces, trajectories, cfg.circle_radius)
-    result = output / "best_speed.json"
-    result.write_text(
-        json.dumps(
-            {
-                "checkpoint": str(Path(checkpoint).resolve()),
-                "checkpoint_sha256": sha256(Path(checkpoint)),
-                "recommended_speed_mm_s": recommend_speed(summary),
-                "selection": "fastest trajectory speed with median max error <= 10 mm on every plant variant",
-                "joint_speed_limits_rad_s": limits.tolist(),
-                "held_usable_rule": "not failed, governor < 10 %, command within 85 % of full-valve joint speeds",
-                "config": asdict(cfg),
-                "summary": summary,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    return result
+def save(result: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=1) + "\n")

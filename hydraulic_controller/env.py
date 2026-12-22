@@ -1,634 +1,305 @@
-"""Vectorized PPO environment: learned hydraulics, planar pivot-velocity tracking, no physics engine.
+"""Vectorized training environment: track moving references with the learned hydraulics, no physics engine.
 
-The frozen actuator network *is* the plant, so training needs neither PhysX nor rendering. Isaac Sim is only used
-to visualize a trained policy (see ``run_controller.py``). The task follows Egli & Hutter (RA-L 2022): the policy
-receives a desired bucket-pivot twist and outputs pilot valve commands directly. External bucket-edge requests
-are converted to pivot commands by the runtime before reaching the policy.
+The frozen actuator network *is* the plant. References are straight and curved strokes toward random reachable
+points, and the policy sees how far it is behind them, so it decides itself how gently to catch up. Every length,
+speed and error scale follows from the measured full-valve joint speeds of the given model.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 
 import torch
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
-from .core import (
-    DEFAULT_ASSET,
-    DEFAULT_MODEL,
-    HOME,
-    MAX_ACTION_DELAY_STEPS,
-    ControllerSettings,
-    HydraulicPlant,
-    measure_joint_speed_limits,
-    resolve_path,
-)
-from .kinematics import CommandGovernor, ExcavatorKinematics
+from .core import DEFAULT_MODEL, DT, Disturbances, HydraulicPlant, limit_gap
+from .kinematics import ACCELERATION, ASSET, CommandGovernor, ExcavatorKinematics, wrap_angle
 
 
 @dataclass
-class HydraulicControlEnvCfg:
-    """Task, reward and randomization settings. Units: m, rad, s unless stated."""
+class EnvCfg:
+    """Task settings. Reward weights are per second, except valve costs, which are per unit of valve stroke."""
 
-    model_path: str = str(DEFAULT_MODEL)
-    # Further actuator networks; environment i runs model i % (1 + len(extra)), so no policy fits a single twin.
-    extra_model_paths: tuple[str, ...] = ()
-    asset_path: str = str(DEFAULT_ASSET)
+    model: str = str(DEFAULT_MODEL)
+    asset: str = str(ASSET)
     num_envs: int = 4096
     device: str = "cuda:0"
     seed: int = 42
     policy_hz: int = 20
-    episode_length_s: float = 6.0
+    lookahead_s: tuple[float, ...] = (0.05, 0.10, 0.15, 0.20)  # how far ahead the policy sees the reference
+    episode_s: float = 10.0
+    disturbances: Disturbances = field(default_factory=Disturbances)
+    governor_margin: float = 0.8  # share of the full-valve joint speeds that commands may use
+    reference_share: float = 0.7  # share of that which references use, leaving the rest for catching up
 
-    # Commands: a target twist is held for a random time; the requested twist slews toward it.
-    speed_max: float = 0.12
-    speed_min: float = 0.01
-    pitch_rate_max: float = 0.3
-    zero_speed_prob: float = 0.1
-    zero_pitch_rate_prob: float = 0.4
-    command_hold_s: tuple[float, float] = (1.0, 3.0)
-    # "uniform": speed_min..speed_max regardless of pose. "achievable": a fraction of what the plant can reach at
-    # the current pose in that direction (speed_limits.SpeedTable, bucket angle held), mostly well inside the limit
-    # and with over_limit_prob just beyond it, clipped to [achievable_speed_min, speed_max].
-    command_speed_mode: str = "uniform"
-    uniform_mix_prob: float = (
-        0.3  # in "achievable" mode, this share still draws speed_min..speed_max, pose-blind
-    )
-    achievable_fraction: tuple[float, float] = (0.05, 0.9)
-    over_limit_prob: float = 0.1
-    over_limit_fraction: tuple[float, float] = (1.0, 1.3)
-    achievable_speed_min: float = 0.002
-    command_step_prob: float = 0.1
-    linear_accel: float = 0.25
-    angular_accel: float = 1.0
-    reset_joint_margin: float = 0.1
-    reset_pitch_std: float = 0.002
-    governor_joint_speed_margin: float = 0.8
+    hold_s: tuple[float, float] = (2.0, 6.0)  # duration of one stroke
+    acceleration: tuple[float, float] = (0.05, ACCELERATION)  # of the reference, drawn per stroke [m/s^2]
+    stop_prob: float = 0.1
+    straight_prob: float = 0.35
+    min_radius: float = 0.04  # of curved strokes [m]
+    turn_bucket_prob: float = 0.4
 
-    # Reward. Tracking terms are per 0.05 s of simulated time; action-rate terms are per unit valve travel.
-    curriculum_steps: int = 300 * 24
-    track_sigma: tuple[float, float] = (0.08, 0.03)
-    track_fine_sigma: float = 0.01
-    track_fine_weight: float = 0.5
-    angular_weight: float = 0.5
-    angular_sigma: tuple[float, float] = (0.3, 0.1)
-    action_rate_l1: float = 0.5
-    action_rate_l2: float = 1.0
-    action_rate_scale: tuple[float, float] = (0.2, 1.0)
-    effort: float = 0.02
-    # Linear error penalties (per speed_max / pitch_rate_max of error). The Gaussian tracking terms fade beyond ~2
-    # sigma; these keep a gradient when a command is out of reach, so the compromise there is learned, not random.
-    linear_error_weight: float = 0.0
-    angular_error_weight: float = 0.0
-    termination_penalty: float = 10.0
-    # Pose-priority slider (opt-in). Each episode draws w in [0, 1], appended to the policy and critic
-    # observations; the angular terms then weigh w * pose_angular_weight_max and w * pose_angular_error_weight_max
-    # instead of angular_weight and angular_error_weight. w = 0 tracks position only, w = 1 weighs bucket
-    # rotation like position (the linear terms sum to 1 + track_fine_weight). The default maxima make w = 1/3
-    # reproduce angular_weight = angular_error_weight = 0.5.
-    pose_priority: bool = False
-    pose_angular_weight_max: float = 1.5
-    pose_angular_error_weight_max: float = 1.5
-    pose_priority_resample_prob: float = 0.2  # chance that a new command target also draws a new w
-    # Carriage rocking penalty, per 0.05 s: weight * (carriage pitch rate / scale)^2. Abrupt valve steps rock the
-    # carriage, so this favours smooth commands. Units: rad/s for the scale.
-    carriage_rate_weight: float = 0.0
-    carriage_rate_scale: float = 0.02
-    # Acceleration tracking (Nan & Hutter, RA-L 2024, eq. 7), per 0.05 s: weight * exp(-|a_err|^2 / sigma^2),
-    # a_err [m/s^2] = (tracked XZ twist change - command change) per policy step. Penalizes lag at starts and stops.
-    accel_weight: float = 0.0
-    accel_sigma: float = 0.1
-    # Reference lookahead (Nan & Hutter 2024): the policy and critic also see the requested twist change over the
-    # next lookahead_steps policy steps. Next command targets are drawn one hold early so the future is exact.
-    # Runners without a known future (gamepad, draw, robot) get zeros, i.e. "hold the current request".
-    lookahead_steps: int = 0
+    # Smooth motion first, then position, then bucket angle. Each error x, relative to its scale and to fine_error,
+    # pays the mean of 1 / (1 + x^2), sharp near zero, and 1 / (1 + x / 2), which still has a slope at large errors.
+    smooth_weight: float = 1.0  # edge velocity error, relative to the reference speed
+    jump_weight: float = 0.5  # change of that error within 50 ms, counted only while the velocity is right
+    position_weight: float = 0.5
+    rotation_weight: float = 0.5  # with half of this, one training in three let the bucket turn by 16 degrees
+    fine_error: float = 0.2
+    # Scales of the pose errors, as time at full speed. Much smaller than what random kicks make unavoidable, and
+    # policies give up on a goal: the bucket angle was once left to drift by 15 degrees for smoother motion.
+    position_s: float = 0.2
+    rotation_s: float = 0.5
+    jump_error: float = 0.1
+    travel_cost: float = 0.05
+    step_cost: float = 0.05  # squared valve steps, for 50 ms steps
 
-    # Learn linear velocity at the bucket pivot to decouple it from bucket rotation. Runtime callers still
-    # request bucket-edge motion. "tip" is retained for historical checkpoints and controlled comparisons.
-    tracked_point: str = "pivot"
-    # Episodes that start mid-motion: this share of resets continues a state from a pool driven for
-    # motion_start_s by a joint-space P controller toward random poses, so histories and the arm are already
-    # moving; the request starts at that motion and slews to the new target. The pool is redriven every
-    # motion_pool_refresh_steps policy steps.
-    motion_start_prob: float = 0.0
-    motion_start_s: float = 1.2
-    motion_pool_size: int = 4096
-    motion_pool_refresh_steps: int = 120
 
-    # Hidden per-episode plant perturbations and observation noise (sim-to-real robustness).
-    randomize: bool = True
-    valve_gain_range: tuple[float, float] = (0.9, 1.1)
-    valve_offset_max: float = 0.02
-    joint_speed_scale_range: tuple[float, float] = (1.0, 1.0)
-    action_delay_max_steps: int = 2
-    noise_q: float = 0.003
-    noise_v: float = 0.02
-    noise_pose: float = 0.002
-    noise_twist: float = 0.005
-    gyro_observations: bool = False
-    gyro_noise_std: float = 0.005
-    gyro_bias_max: float = 0.003
-    sensor_delay_max_steps: int = 2
-    # Closed-to-open spool dead time (core.DeadbandGate) per actuator model, in model order (model_path, then
-    # extra_model_paths): [[boom -, +], [arm -, +], [bucket -, +]] 100 Hz ticks. Empty = off. Each episode adds
-    # a uniform integer in [-deadband_jitter_steps, +deadband_jitter_steps], floored at 0.
-    deadband_ticks: tuple = ()
-    deadband_jitter_steps: int = 0
+class HydraulicEnv(VecEnv):
+    """RSL-RL environment around :class:`HydraulicPlant`; everything except logging runs in one compiled step."""
 
-    @property
-    def settings(self) -> ControllerSettings:
-        if 100 % self.policy_hz or not 5 <= self.policy_hz <= 100:
+    num_actions = 3
+
+    def __init__(self, cfg: EnvCfg, compile: bool = True):
+        if 100 % cfg.policy_hz:
             raise ValueError("policy_hz must divide the 100 Hz hydraulic rate")
-        return ControllerSettings(
-            decimation=100 // self.policy_hz, speed_max=self.speed_max, pitch_rate_max=self.pitch_rate_max
-        )
-
-
-class HydraulicControlEnv(VecEnv):
-    """RSL-RL vectorized environment around :class:`HydraulicPlant`."""
-
-    def __init__(self, cfg: HydraulicControlEnvCfg):
-        if cfg.action_delay_max_steps > MAX_ACTION_DELAY_STEPS:
-            raise ValueError(f"action_delay_max_steps must be <= {MAX_ACTION_DELAY_STEPS}")
-        if cfg.lookahead_steps < 0 or cfg.lookahead_steps / cfg.policy_hz >= cfg.command_hold_s[0]:
-            raise ValueError("lookahead_steps must be >= 0 and span less than the shortest command hold")
-        if cfg.deadband_ticks and (len(cfg.deadband_ticks) != 1 + len(cfg.extra_model_paths)
-                                   or torch.tensor(cfg.deadband_ticks).shape[1:] != (3, 2)):
-            raise ValueError("deadband_ticks needs one [[-, +]] * 3 table per actuator model")
-        self.cfg = cfg
-        self.device = cfg.device
-        self.num_envs = cfg.num_envs
-        self.num_actions = 3
-        self.settings = cfg.settings
-        self.decimation = self.settings.decimation
-        self.policy_dt = self.settings.policy_dt
-        self.time_scale = self.policy_dt / 0.05  # the reward's tracking and penalty terms are per 0.05 s
-        self.max_episode_length = round(cfg.episode_length_s / self.policy_dt)
-        self.episode_length_buf = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        self.common_step_counter = 0
         torch.manual_seed(cfg.seed)
+        self.cfg, self.device, self.num_envs = cfg, cfg.device, cfg.num_envs
+        self.decimation = 100 // cfg.policy_hz
+        self.dt = DT * self.decimation
+        self.max_episode_length = round(cfg.episode_s / self.dt)
+        self.episode_length_buf = torch.zeros(cfg.num_envs, dtype=torch.long, device=cfg.device)
+        self.kin = ExcavatorKinematics(cfg.asset, cfg.device)
+        self.plant = HydraulicPlant(self.kin, cfg.model)
+        self.joint_speeds = self.plant.joint_speeds
+        self.governor = CommandGovernor(self.kin, self.joint_speeds, cfg.governor_margin)
+        self.poses = self.plant.covered_poses(margin=0.15)
+        self.goals = self.kin.pose_jacobian(self.poses, "pivot")[0][:, :2]
+        self.speed_max, self.pitch_rate_max = self._reachable_speeds()
+        self.gap_limit = (0.25 * self.speed_max, 0.25 * self.pitch_rate_max)
+        self.taps = [max(1, round(t / self.dt)) for t in cfg.lookahead_s]
+        self.common_step_counter = 0
+        self._compiled = torch.compile(self._step) if compile else self._step
+        with torch.no_grad():
+            self.state = self._new_episodes()
+            self.state, self._obs = self._command(self.state)
 
-        self.kin = ExcavatorKinematics(cfg.asset_path, self.device)
-        self.kin.build_collision_grid()
-        extra = tuple(resolve_path(path) for path in cfg.extra_model_paths)
-        self.plant = HydraulicPlant(
-            cfg.model_path, self.kin, self.num_envs, self.device, self.settings, extra, cfg.tracked_point
-        )
-        self.speed_table = None
-        if cfg.command_speed_mode == "achievable":
-            from .core import ROOT
-            from .speed_limits import SpeedTable
-
-            self.speed_table = SpeedTable.load_or_build(cfg.model_path, self.kin, ROOT / "runs/speed_tables")
-        elif cfg.command_speed_mode != "uniform":
-            raise ValueError(f"unknown command_speed_mode {cfg.command_speed_mode!r}")
-        from .observations import SensorObservation, SensorSettings
-
-        self.sensors = None
-        if cfg.gyro_observations:
-            settings = SensorSettings(
-                cfg.gyro_noise_std, cfg.gyro_bias_max, cfg.noise_q, cfg.sensor_delay_max_steps
-            )
-            if not cfg.randomize:
-                settings = SensorSettings(0.0, 0.0, 0.0, 0)
-            self.sensors = SensorObservation(self.plant, settings)
-        self.joint_speed_limits = None
-        if cfg.governor_joint_speed_margin > 0:
-            self.joint_speed_limits = measure_joint_speed_limits(
-                cfg.model_path, self.kin, self._sample_poses(64), self.settings
-            )
-        self.governor = CommandGovernor(
-            self.kin,
-            self.settings,
-            self.joint_speed_limits,
-            cfg.governor_joint_speed_margin,
-            cfg.tracked_point,
-        )
-        self.motion_pool = None
-        if cfg.motion_start_prob > 0:
-            self.motion_pool = MotionStartPool(self, extra)
-
-        n = self.num_envs
-        self.target = torch.zeros(n, 3, device=self.device)
-        self.requested = torch.zeros_like(self.target)
-        self.command = torch.zeros_like(self.target)
-        self.intervention = torch.zeros(n, device=self.device)
-        self.hold_timer = torch.zeros(n, device=self.device)
-        self.next_target = torch.zeros_like(self.target)
-        self.next_hold = torch.zeros_like(self.hold_timer)
-        self.next_step = torch.zeros(n, dtype=torch.bool, device=self.device)
-        self.priority = torch.full((n,), 1 / 3, device=self.device)
-        self._noise = self._noise_scale() if cfg.randomize else None
-        self._reset_idx(torch.arange(n, device=self.device))
-        self._update_command(resample=False)
-        self._last_twist = self.plant.tracking_state()[1]
-        self._last_command = self.command.clone()
-        self._obs = self._compute_observations()
+    def _pay(self, x: torch.Tensor) -> torch.Tensor:
+        x = x / self.cfg.fine_error
+        return 0.5 / (1 + x.square()) + 0.5 / (1 + x / 2)
 
     # ---- VecEnv -------------------------------------------------------------------------------------------------
 
     def get_observations(self) -> TensorDict:
         return self._obs
 
-    def contract(self) -> dict:
-        """Plant contract plus the governor configuration needed to reproduce admitted commands."""
-        contract = self.plant.contract()
-        if self.sensors is not None:
-            from .sensors import SENSOR_CONTRACT
-
-            contract["sensors"] = SENSOR_CONTRACT
-            contract["sensor_randomization"] = self.sensors.contract()
-        if self.motion_pool is not None:
-            contract["motion_start"] = {
-                "prob": self.cfg.motion_start_prob,
-                "seconds": self.cfg.motion_start_s,
-            }
-        if self.joint_speed_limits is not None:
-            contract["joint_speed_limits_rad_s"] = self.joint_speed_limits.tolist()
-            contract["governor_joint_speed_margin"] = self.cfg.governor_joint_speed_margin
-        if self.cfg.pose_priority:
-            contract["observation_dim"] += 1
-            contract["observation_fields"] = [*contract["observation_fields"], "pose_priority"]
-            contract["pose_priority"] = {
-                "default": 1 / 3,
-                "angular_weight_max": self.cfg.pose_angular_weight_max,
-                "angular_error_weight_max": self.cfg.pose_angular_error_weight_max,
-                "meaning": f"0 tracks {self.cfg.tracked_point} position only, 1 weighs bucket rotation like position",
-            }
-        if self.cfg.lookahead_steps:
-            contract["observation_dim"] += 3 * self.cfg.lookahead_steps
-            contract["observation_fields"] = [*contract["observation_fields"], "lookahead"]
-            contract["lookahead"] = {
-                "steps": self.cfg.lookahead_steps,
-                "meaning": "requested twist at policy steps k+1..k+N minus at k [m/s, m/s, rad/s], step-major; "
-                "zeros hold the current request",
-            }
-        return contract
-
     @torch.no_grad()
     def step(self, actions: torch.Tensor) -> tuple[TensorDict, torch.Tensor, torch.Tensor, dict]:
-        cfg, plant = self.cfg, self.plant
-        progress = min(1.0, self.common_step_counter / max(1, cfg.curriculum_steps))
+        obs, reward, done, log = self.advance(actions.clone(), torch.zeros_like(actions))
+        extras = {"time_outs": done}
+        if self.common_step_counter % 8 == 0:
+            extras["log"] = log
+        return obs, reward, done.long(), extras
 
-        def lerp(pair):
-            return pair[0] + (pair[1] - pair[0]) * progress
+    def detach(self) -> None:
+        """Forget how the current state came about, so gradients reach back to here at most."""
+        self.state = {key: value.detach() for key, value in self.state.items()}
+        self._obs = self._obs.detach()
 
-        sigma, sigma_w = lerp(cfg.track_sigma), lerp(cfg.angular_sigma)
-        previous = plant.u_cmd.clone()
-        plant.begin_action(actions)
-        du = plant.u_cmd - previous
+    def advance(self, actions: torch.Tensor, noise: torch.Tensor, damping: float = 1.0):
+        """One policy step whose reward and observations can be differentiated with respect to the actions.
 
-        track = torch.zeros(self.num_envs, device=self.device)
-        angular = torch.zeros_like(track)
-        speed_error = torch.zeros_like(track)
-        angle_rate_error = torch.zeros_like(track)
-        carriage = torch.zeros_like(track)
-        collided = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        for _ in range(self.decimation):
-            plant.step()
-            if self.sensors is not None:
-                self.sensors.step()
-            _, twist = plant.tracking_state()
-            error = twist - self.command
-            e2 = error[:, :2].square().sum(1)
-            track += torch.exp(-e2 / sigma**2) + cfg.track_fine_weight * torch.exp(
-                -e2 / cfg.track_fine_sigma**2
-            )
-            angular += torch.exp(-error[:, 2].square() / sigma_w**2)
-            speed_error += e2.sqrt()
-            angle_rate_error += error[:, 2].abs()
-            carriage += plant.v[:, 3].square()
-            collided |= self.kin.colliding(plant.q)
-        for value in (track, angular, speed_error, angle_rate_error, carriage):
-            value /= self.decimation
-        accel_error = ((twist - self._last_twist)[:, :2] - (self.command - self._last_command)[:, :2]).norm(
-            dim=1
-        ) / self.policy_dt
-        accel = torch.exp(-accel_error.square() / cfg.accel_sigma**2)
-
-        if cfg.pose_priority:
-            angular_weight = self.priority * cfg.pose_angular_weight_max
-            angular_error_weight = self.priority * cfg.pose_angular_error_weight_max
-        else:
-            angular_weight, angular_error_weight = cfg.angular_weight, cfg.angular_error_weight
-        rate_scale = lerp(cfg.action_rate_scale)
-        reward = self.time_scale * (
-            track
-            + angular_weight * angular
-            + cfg.accel_weight * accel
-            - cfg.effort * plant.u_cmd.square().sum(1)
-        )
-        reward -= rate_scale * (
-            cfg.action_rate_l1 * du.abs().sum(1) + cfg.action_rate_l2 * du.square().sum(1)
-        )
-        reward -= self.time_scale * (
-            cfg.linear_error_weight * speed_error / cfg.speed_max
-            + angular_error_weight * angle_rate_error / cfg.pitch_rate_max
-            + cfg.carriage_rate_weight * carriage / cfg.carriage_rate_scale**2
-        )
-        terminated = plant.invalid | plant.limit_hit | collided
-        reward -= cfg.termination_penalty * terminated.float()
-
+        ``noise`` is added to the actions, but the valve movement it causes costs nothing: when it did, fast policies
+        learned to open their valves fully, where the tanh of the commands hides noise.
+        ``damping`` scales the gradients that pass from one step to the one before through the machine's state.
+        Returns the observations, reward, which episodes ran out of time, and values to log.
+        """
         self.episode_length_buf += 1
-        timeout = (self.episode_length_buf >= self.max_episode_length) & ~terminated
-        dones = terminated | timeout
-        moving = self.command[:, :2].norm(dim=1) > 0.005
-        extras = {
-            "time_outs": timeout,
-            "log": {
-                "Tracking/speed_error_mm_s": speed_error.mean() * 1000,
-                "Tracking/speed_error_moving_mm_s": (speed_error * moving).sum()
-                / moving.sum().clamp_min(1)
-                * 1000,
-                "Tracking/angular_rate_error": angle_rate_error.mean(),
-                "Tracking/carriage_rate_rms": carriage.mean().sqrt(),
-                "Tracking/accel_error_m_s2": accel_error.mean(),
-                "Tracking/sigma_mm_s": torch.tensor(sigma * 1000),
-                "Valves/du_mean": du.abs().mean(),
-                "Valves/du_p99": torch.quantile(du.abs().flatten(), 0.99),
-                "Valves/saturated": (plant.u_cmd.abs() > 0.98).float().mean(),
-                "Valves/abs_mean": plant.u_cmd.abs().mean(),
-                "Termination/limit": plant.limit_hit.float().mean(),
-                "Termination/collision": collided.float().mean(),
-                "Termination/invalid": plant.invalid.float().mean(),
-                "Command/governor_fraction": self.intervention.mean(),
-                "Curriculum/progress": torch.tensor(progress),
-            },
-        }
-        done_ids = dones.nonzero().flatten()
-        if len(done_ids):
-            self._reset_idx(done_ids)
-        self._update_command(resample=True)
-        # After resets, so a new episode's first acceleration is measured from its own start.
-        self._last_twist = plant.tracking_state()[1]
-        self._last_command = self.command.clone()
-        self._obs = self._compute_observations()
+        timeout = self.episode_length_buf >= self.max_episode_length
+        self.state, policy, critic, reward, timeout, log = self._compiled(self.state, actions, noise, timeout)
+        if damping < 1:
+            self.state = {
+                key: damping * value + (1 - damping) * value.detach() if value.requires_grad else value
+                for key, value in self.state.items()
+            }
+        self.episode_length_buf *= ~timeout
         self.common_step_counter += 1
-        if self.motion_pool is not None and self.common_step_counter % cfg.motion_pool_refresh_steps == 0:
-            self.motion_pool.refresh()
-        return self._obs, reward, dones.long(), extras
+        self._obs = TensorDict({"policy": policy, "critic": critic}, batch_size=[self.num_envs])
+        log = {key: value.detach() for key, value in log.items()}
+        return self._obs, reward, timeout, log
 
-    # ---- Task internals -----------------------------------------------------------------------------------------
+    # ---- Task ---------------------------------------------------------------------------------------------------
 
-    def _noise_scale(self) -> torch.Tensor:
-        """Per-feature observation noise amplitude, laid out as :meth:`HydraulicPlant.observe`."""
-        cfg = self.cfg
-        v_taps = (self.plant.model.v_history.shape[1] + 1) // 2
-        u_taps = len(range(0, self.plant.u_cmd_history.shape[1], self.plant.model.source.u_stride))
-        parts = [
-            (4, cfg.noise_q),
-            (4 * v_taps, cfg.noise_v),
-            (3 * u_taps, 0.0),
-            (2, cfg.noise_pose),
-            (2, cfg.noise_q),
-            (3, cfg.noise_twist),
-            (3, 0.0),
-            (3, cfg.noise_twist),
-        ]
-        scale = torch.cat([torch.full((count,), value, device=self.device) for count, value in parts])
-        if len(scale) != self.plant.observe(self.command[:1].expand(self.num_envs, 3)).shape[1]:
-            raise RuntimeError("Observation noise layout does not match HydraulicPlant.observe")
-        return scale
+    def _reachable_speeds(self) -> tuple[float, float]:
+        """Pivot speed [m/s] that a tenth of all poses and directions exceed, and half the bucket's joint speed."""
+        angle = 2 * math.pi * torch.rand(len(self.poses), device=self.device)
+        request = torch.stack((angle.cos(), angle.sin(), 0 * angle), dim=1)  # 1 m/s is always scaled down
+        admitted, _ = self.governor(self.poses, 0 * self.poses, request)
+        speed = torch.quantile(admitted[:, :2].norm(dim=1), 0.9)
+        return float(speed), 0.5 * float(self.joint_speeds[2].min())
 
-    def _compute_observations(self) -> TensorDict:
-        clean = self.plant.observe(self.command)
-        policy = clean
-        if self.sensors is not None:
-            policy = self.sensors.observe(self.command)
-        elif self._noise is not None:
-            policy = clean + (2 * torch.rand_like(clean) - 1) * self._noise
-        plant = self.plant
-        privileged = torch.cat(
-            (
-                plant.valve_gain - 1,
-                plant.valve_offset,
-                plant.speed_scale[:, :3] - 1,
-                plant.action_delay[:, None].float() / MAX_ACTION_DELAY_STEPS,
-            ),
-            dim=1,
+    def _new_episodes(self) -> dict[str, torch.Tensor]:
+        n, device, cfg = self.num_envs, self.device, self.cfg
+        pick = torch.randint(len(self.poses), (n,), device=device)
+        s = self.plant.reset(self.poses[pick], cfg.disturbances)
+        pose, _ = self.kin.pose_jacobian(s["q"], "pivot")
+        return s | {
+            "u": torch.zeros(n, 3, device=device),
+            "u_quiet": torch.zeros(n, 3, device=device),  # without exploration noise
+            "place": pose,  # reference pose of the pivot
+            # Reference twists from now to the end of the lookahead, one per policy step.
+            "plan": torch.zeros(n, self.taps[-1] + 1, 3, device=device),
+            "stroke": torch.zeros(n, 5, device=device),  # speed, heading, curvature, pitch rate, acceleration
+            "left": torch.zeros(n, device=device),
+            "errors": torch.zeros(n, 5, 3, device=device),  # relative velocity errors of the last 5 ticks
+        }
+
+    def _plan(self, s: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Advance the reference by one policy step at the far end of the lookahead."""
+        cfg, n, device, dt = self.cfg, self.num_envs, self.device, self.dt
+        r = torch.rand(n, 8, device=device)
+        # A new stroke heads for a random reachable point, so references rarely push against the workspace.
+        goal = self.goals[torch.randint(len(self.goals), (n,), device=device)] - s["place"][:, :2]
+        speed = r[:, 0] * self.speed_max * (r[:, 1] > cfg.stop_prob)
+        radius = torch.maximum(
+            cfg.min_radius / r[:, 2].clamp_min(1e-3), speed.square() / (0.6 * ACCELERATION)
         )
-        if self.cfg.pose_priority:
-            # The slider is a setting, not a measurement: no noise.
-            policy = torch.cat((policy, self.priority[:, None]), dim=1)
-            clean = torch.cat((clean, self.priority[:, None]), dim=1)
-        if self.cfg.lookahead_steps:
-            ahead = self._lookahead().flatten(1)  # a plan, not a measurement: no noise
-            policy = torch.cat((policy, ahead), dim=1)
-            clean = torch.cat((clean, ahead), dim=1)
-        critic = torch.cat((clean, privileged), dim=1)
-        return TensorDict({"policy": policy, "critic": critic}, batch_size=[self.num_envs])
+        curvature = torch.where(r[:, 3] < cfg.straight_prob, 0.0, 1 / radius) * torch.sign(r[:, 4] - 0.5)
+        pitch_rate = (2 * r[:, 5] - 1) * self.pitch_rate_max * (r[:, 6] < cfg.turn_bucket_prob)
+        slow, fast = cfg.acceleration
+        accel = slow + (fast - slow) * r[:, 7]
+        fresh = torch.stack((speed, torch.atan2(goal[:, 1], goal[:, 0]), curvature, pitch_rate, accel), 1)
+        new = s["left"] <= 0
+        low, high = cfg.hold_s
+        left = torch.where(new, low + (high - low) * torch.rand(n, device=device), s["left"]) - dt
+        stroke = torch.where(new[:, None], fresh, s["stroke"])
+        speed, heading, curvature, pitch_rate, accel = stroke.unbind(1)
+        heading = heading + curvature * speed * dt
+        target = torch.stack((speed * heading.cos(), speed * heading.sin(), pitch_rate), dim=1)
+        # The reference slows down, at its own acceleration, to leave the policy some speed to catch up with.
+        # A stroke that runs into a joint limit or the machine itself ends.
+        target, removed = self.governor(s["q"], s["v"], target / cfg.reference_share)
+        target = cfg.reference_share * target
+        left = torch.where((removed > 0.5) & (speed > 0), 0.0, left)
+        last = s["plan"][:, -1]
+        change = target - last
+        limit = accel[:, None] * dt / change[:, :2].norm(dim=1, keepdim=True).clamp_min(1e-9)
+        newest = last + torch.cat((change[:, :2] * limit.clamp_max(1), change[:, 2:].clamp(-dt, dt)), dim=1)
+        stroke = torch.stack((speed, heading, curvature, pitch_rate, accel), dim=1)
+        plan = torch.cat((s["plan"][:, 1:], newest[:, None]), dim=1)
+        return s | {"plan": plan, "stroke": stroke, "left": left}
 
-    def _sample_poses(self, count: int) -> torch.Tensor:
-        """Valid random arm poses [rad] with carriage pitch near its recorded rest value."""
-        cfg, kin = self.cfg, self.kin
-        q = torch.tensor(HOME, device=self.device).repeat(count, 1)
-        pending = torch.arange(count, device=self.device)
-        lo = kin.limits[:3, 0] + cfg.reset_joint_margin
-        hi = kin.limits[:3, 1] - cfg.reset_joint_margin
-        for _ in range(10):
-            if not len(pending):
-                break
-            samples = torch.empty(len(pending), 4, device=self.device)
-            samples[:, :3] = lo + (hi - lo) * torch.rand(len(pending), 3, device=self.device)
-            samples[:, 3] = torch.randn(len(pending), device=self.device) * cfg.reset_pitch_std
-            good = kin.valid(samples, self.settings.joint_margin)
-            q[pending[good]] = samples[good]
-            pending = pending[~good]
-        return q
+    def _command(self, s: dict[str, torch.Tensor]):
+        """Move the reference on and build the observations."""
+        s = self._plan(s)
+        q, rates = self.plant.measure(s)
+        reference, removed = self.governor(q, rates[:, 0], s["plan"][:, 0])
+        ahead = s["plan"][:, self.taps] - s["plan"][:, :1]
+        gap = limit_gap(self._gap(s, q), self.gap_limit)
+        policy = self.plant.observe(q, rates, s["command_history"], reference, gap, ahead)
+        true_rates = torch.cat((s["v"][:, None], s["v_history"][:, 1::2] * s["joint_speed"][:, None]), dim=1)
+        clean = self.plant.observe(
+            s["q"], true_rates, s["command_history"], reference, self._gap(s, s["q"]), ahead
+        )
+        delays = torch.stack((s["valve_delay"], s["sensor_delay"]), dim=1) * DT / 0.05
+        hidden = (
+            s["valve_gain"] - 1,
+            s["valve_offset"],
+            s["kick"],
+            s["joint_speed"][:, :3] - 1,
+        )
+        s = s | {"removed": removed}
+        return s, TensorDict(
+            {"policy": policy, "critic": torch.cat((clean, *hidden, delays), 1)}, [self.num_envs]
+        )
 
-    def _reset_idx(self, ids: torch.Tensor) -> None:
-        cfg = self.cfg
-        count = len(ids)
-        self.plant.reset(ids, self._sample_poses(count))
-        self.episode_length_buf[ids] = 0
-        if cfg.randomize:
-            low, high = cfg.valve_gain_range
-            self.plant.valve_gain[ids] = low + (high - low) * torch.rand(count, 3, device=self.device)
-            self.plant.valve_offset[ids] = (
-                2 * torch.rand(count, 3, device=self.device) - 1
-            ) * cfg.valve_offset_max
-            low, high = cfg.joint_speed_scale_range
-            self.plant.speed_scale[ids, :3] = low + (high - low) * torch.rand(count, 3, device=self.device)
-            self.plant.action_delay[ids] = torch.randint(
-                0, cfg.action_delay_max_steps + 1, (count,), device=self.device
+    def _gap(self, s: dict[str, torch.Tensor], q: torch.Tensor) -> torch.Tensor:
+        """Reference pose of the pivot minus its pose at joint angles q."""
+        pose, _ = self.kin.pose_jacobian(q, "pivot")
+        return torch.cat(
+            (s["place"][:, :2] - pose[:, :2], wrap_angle(s["place"][:, 2:] - pose[:, 2:])), dim=1
+        )
+
+    def _step(self, s: dict[str, torch.Tensor], actions, noise, timeout):
+        cfg, dt = self.cfg, self.dt
+        u, u_quiet = torch.tanh(actions + noise), torch.tanh(actions)
+        du = u_quiet - s["u_quiet"]
+        reference = s["plan"][:, 0]
+        ref_speed = reference[:, :2].norm(dim=1)
+        # Errors count at the cutting edge, where uneven bucket motion shows too, relative to these scales.
+        speed_scale = ref_speed + 0.1 * self.speed_max
+        smooth = jumps = position = rotation = error_sum = torch.zeros_like(ref_speed)
+        errors, place = s["errors"], s["place"]
+        for _ in range(self.decimation):
+            s = self.plant.tick(s, u)
+            place = place + DT * reference
+            s = s | {"place": place}
+            _, twist = self.kin.twist(s["q"], s["v"], "tip")
+            error = twist - self.kin.tip_to_pivot(s["q"], reference, sign=1.0)
+            size = error[:, :2].norm(dim=1)
+            relative = torch.cat(
+                (error[:, :2] / speed_scale[:, None], error[:, 2:] / self.pitch_rate_max), dim=1
             )
-        if cfg.deadband_ticks:   # a plant correction, not a perturbation: only the jitter is randomization
-            table = torch.tensor(cfg.deadband_ticks, dtype=torch.long, device=self.device)
-            group = getattr(self.plant.model, "group", torch.zeros(self.num_envs, dtype=torch.long, device=self.device))
-            j = cfg.deadband_jitter_steps if cfg.randomize else 0
-            jitter = torch.randint(-j, j + 1, (count, 3, 2), device=self.device)
-            self.plant.deadband.ticks[ids] = (table[group[ids]] + jitter).clamp_min(0)
-        moving = ids[:0]
-        if self.motion_pool is not None:
-            moving = ids[torch.rand(count, device=self.device) < cfg.motion_start_prob]
-            moving = self.motion_pool.load(moving)
-        if self.sensors is not None:
-            self.sensors.reset(ids)
-            self.sensors.prime(moving)
-        self.requested[ids] = 0
-        if len(moving):
-            # The request starts at the motion already under way (a stale command), then slews to the new target.
-            _, twist = self.plant.tracking_state()
-            twist = twist[moving]
-            twist[:, :2] *= (
-                cfg.speed_max / twist[:, :2].norm(dim=1, keepdim=True).clamp_min(1e-9)
-            ).clamp_max(1)
-            twist[:, 2].clamp_(-cfg.pitch_rate_max, cfg.pitch_rate_max)
-            self.requested[moving] = twist
-        if cfg.lookahead_steps:
-            self._sample_targets(ids, into_next=True)
-            self._promote(ids)
-        else:
-            self._sample_targets(ids)
-        if cfg.pose_priority:  # drawn last, so configurations without it keep their random streams
-            self.priority[ids] = torch.rand(count, device=self.device)
-
-    def _sample_targets(self, ids: torch.Tensor, into_next: bool = False) -> None:
-        """Draw command targets and holds for ``ids``; ``into_next`` stores them for :meth:`_promote`."""
-        cfg = self.cfg
-        count = len(ids)
-        direction = torch.rand(count, device=self.device) * (2 * torch.pi)
-        if self.speed_table is None:
-            speed = cfg.speed_min + (cfg.speed_max - cfg.speed_min) * torch.rand(count, device=self.device)
-        else:
-            reach = self.speed_table.lookup(self.plant.q[ids], direction)
-            low, high = cfg.achievable_fraction
-            fraction = low + (high - low) * torch.rand(count, device=self.device)
-            over = torch.rand(count, device=self.device) < cfg.over_limit_prob
-            low, high = cfg.over_limit_fraction
-            fraction[over] = low + (high - low) * torch.rand(int(over.sum()), device=self.device)
-            speed = (fraction * reach).clamp(cfg.achievable_speed_min, cfg.speed_max)
-            # Keep covering pose-blind requests (static-speed paths, gamepad), far beyond the limit at hard poses.
-            blind = torch.rand(count, device=self.device) < cfg.uniform_mix_prob
-            uniform = cfg.speed_min + (cfg.speed_max - cfg.speed_min) * torch.rand(count, device=self.device)
-            speed = torch.where(blind, uniform, speed)
-        speed *= torch.rand(count, device=self.device) >= cfg.zero_speed_prob
-        angular = (2 * torch.rand(count, device=self.device) - 1) * cfg.pitch_rate_max
-        angular *= torch.rand(count, device=self.device) >= cfg.zero_pitch_rate_prob
-        target = torch.stack((speed * direction.cos(), speed * direction.sin(), angular), dim=1)
-        low, high = cfg.command_hold_s
-        hold = low + (high - low) * torch.rand(count, device=self.device)
-        step = torch.rand(count, device=self.device) < cfg.command_step_prob
-        if into_next:
-            self.next_target[ids], self.next_hold[ids], self.next_step[ids] = target, hold, step
-            return
-        self.target[ids], self.hold_timer[ids] = target, hold
-        self.requested[ids[step]] = self.target[ids[step]]
-
-    def _promote(self, ids: torch.Tensor) -> None:
-        """Make the pre-drawn next targets current for ``ids`` and draw new next ones."""
-        self.target[ids], self.hold_timer[ids] = self.next_target[ids], self.next_hold[ids]
-        step = ids[self.next_step[ids]]
-        self.requested[step] = self.target[step]
-        self._sample_targets(ids, into_next=True)
-
-    def _slew(self, requested: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """One policy step of the requested twist toward the target at the command accelerations."""
-        cfg, dt = self.cfg, self.policy_dt
-        delta = target - requested
-        linear = delta[:, :2] * (
-            cfg.linear_accel * dt / delta[:, :2].norm(dim=1, keepdim=True).clamp_min(1e-9)
-        ).clamp_max(1)
-        angular = delta[:, 2:].clamp(-cfg.angular_accel * dt, cfg.angular_accel * dt)
-        return requested + torch.cat((linear, angular), dim=1)
-
-    def _lookahead(self) -> torch.Tensor:
-        """Requested twist at the next lookahead_steps policy steps minus now [N, steps, 3], as
-        :meth:`_update_command` will produce it (episode ends aside). At most one hold expires in the window."""
-        requested, target, timer = self.requested, self.target, self.hold_timer.clone()
-        switched = torch.zeros_like(self.next_step)
-        future = []
-        for _ in range(self.cfg.lookahead_steps):
-            timer -= self.policy_dt
-            switch = (timer <= 0) & ~switched
-            switched |= switch
-            target = torch.where(switch[:, None], self.next_target, target)
-            requested = torch.where((switch & self.next_step)[:, None], self.next_target, requested)
-            requested = self._slew(requested, target)
-            future.append(requested - self.requested)
-        return torch.stack(future, dim=1)
-
-    def _update_command(self, resample: bool) -> None:
-        cfg, dt = self.cfg, self.policy_dt
-        if resample:
-            self.hold_timer -= dt
-            expired = (self.hold_timer <= 0).nonzero().flatten()
-            if len(expired):
-                if cfg.lookahead_steps:
-                    self._promote(expired)
-                else:
-                    self._sample_targets(expired)
-                if cfg.pose_priority:
-                    redraw = expired[
-                        torch.rand(len(expired), device=self.device) < cfg.pose_priority_resample_prob
-                    ]
-                    self.priority[redraw] = torch.rand(len(redraw), device=self.device)
-        self.requested[:] = self._slew(self.requested, self.target)
-        self.command[:], self.intervention[:] = self.governor(self.plant.q, self.plant.v, self.requested)
-
-
-class MotionStartPool:
-    """States already in motion, for episodes that should not start at rest (Egli & Hutter start theirs after
-    1.2 s of a position controller). A separate batch of the same plant, with its own model per row matching
-    the environments' (row ``i`` runs model ``i % models``), is driven by a joint-space P controller toward
-    random nearby poses. Rows that end invalid, at an end stop or in collision are never handed out.
-    """
-
-    def __init__(self, env: HydraulicControlEnv, extra_models: tuple):
-        cfg = env.cfg
-        self.env = env
-        self.models = 1 + len(extra_models)
-        size = cfg.motion_pool_size - cfg.motion_pool_size % self.models
-        if size < self.models:
-            raise ValueError("motion_pool_size must hold at least one row per actuator model")
-        self.plant = HydraulicPlant(cfg.model_path, env.kin, size, env.device, env.settings, extra_models)
-        self.ticks = round(cfg.motion_start_s / env.settings.dt)
-        self.good = torch.zeros(size, dtype=torch.bool, device=env.device)
-        self.refresh()
-
-    @torch.no_grad()
-    def refresh(self) -> None:
-        env, plant = self.env, self.plant
-        size, device = plant.count, env.device
-        rows = torch.arange(size, device=device)
-        start = env._sample_poses(size)
-        plant.reset(rows, start)
-        limits = env.kin.limits[:3]
-        margin = env.cfg.reset_joint_margin
-        goal = (start[:, :3] + (2 * torch.rand(size, 3, device=device) - 1) * 0.6).clamp(
-            limits[:, 0] + margin, limits[:, 1] - margin
+            change = (relative - errors[:, -1]).norm(dim=1)
+            errors = torch.cat((relative[:, None], errors[:, :-1]), dim=1)
+            gap = self.kin.tip_to_pivot(s["q"], self._gap(s, s["q"]), sign=1.0)
+            smooth = smooth + self._pay(size / speed_scale)
+            jumps = jumps + 1 / (
+                1 + (size / speed_scale / cfg.fine_error).square() + (change / cfg.jump_error).square()
+            )
+            position = position + self._pay(gap[:, :2].norm(dim=1) / (cfg.position_s * self.speed_max))
+            rotation = rotation + self._pay(gap[:, 2].abs() / (cfg.rotation_s * self.pitch_rate_max))
+            error_sum = error_sum + size
+        reward = (
+            dt
+            / self.decimation
+            * (
+                cfg.smooth_weight * smooth
+                + cfg.jump_weight * jumps
+                + cfg.position_weight * position
+                + cfg.rotation_weight * rotation
+            )
         )
-        gain = 1.0 + 4.0 * torch.rand(size, 1, device=device)
-        reach = 0.3 + 0.7 * torch.rand(size, 1, device=device)  # largest valve opening per row
-        bad = torch.zeros(size, dtype=torch.bool, device=device)
-        # A raw action of atanh(u) makes the plant's tanh send exactly u.
-        for tick in range(self.ticks):
-            u = (gain * (goal - plant.q[:, :3])).clamp(-1, 1) * reach
-            plant.begin_action(torch.atanh(u.clamp(-0.999, 0.999)))
-            plant.step()
-            bad |= plant.invalid | plant.limit_hit
-            if tick % 10 == 9 or tick == self.ticks - 1:  # the arm moves well under a link width in 0.1 s
-                bad |= env.kin.colliding(plant.q)
-        self.good = ~bad
+        travel = du.abs().sum(1)
+        cost = cfg.travel_cost * travel + cfg.step_cost * 0.05 / dt * du.square().sum(1)
+        reward = reward - cost
+        # An arm at an end stop or in a collision stays there for a second on average and then starts anew, which
+        # counts as a time-out, so its value includes what would have followed. Policies that could truly end their
+        # episodes learned to do so whenever valve costs outweighed what they earned.
+        stopped = s["failed"] | self.kin.colliding(s["q"])
+        timeout = timeout | (stopped & (torch.rand_like(reward) < dt))
 
-    def load(self, ids: torch.Tensor) -> torch.Tensor:
-        """Continue environments ``ids`` from random good pool rows of their own model; returns those loaded."""
-        if not len(ids):
-            return ids
-        group = ids % self.models
-        loaded = torch.zeros(len(ids), dtype=torch.bool, device=ids.device)
-        rows = torch.zeros_like(ids)
-        for k in range(self.models):
-            mine = (group == k).nonzero().flatten()
-            candidates = (
-                self.good & (torch.arange(len(self.good), device=ids.device) % self.models == k)
-            ).nonzero()
-            if not len(mine) or not len(candidates):
-                continue
-            pick = torch.randint(len(candidates), (len(mine),), device=ids.device)
-            rows[mine] = candidates.flatten()[pick]
-            loaded[mine] = True
-        ids, rows = ids[loaded], rows[loaded]
-        self.env.plant.copy_state(ids, self.plant, rows)
-        return ids
+        moving = ref_speed > 0.02 * self.speed_max
+        log = {
+            "Tracking/speed_error_mm_s": 1000 * error_sum.mean() / self.decimation,
+            "Tracking/relative_error": (error_sum / speed_scale * moving).sum()
+            / moving.sum()
+            / self.decimation,
+            "Tracking/position_error_mm": 1000 * gap[:, :2].norm(dim=1).mean(),
+            "Tracking/rotation_error_deg": gap[:, 2].abs().mean().rad2deg(),
+            "Reward/smooth": smooth.mean() / self.decimation,
+            "Reward/jumps": jumps.mean() / self.decimation,
+            "Reward/position": position.mean() / self.decimation,
+            "Reward/rotation": rotation.mean() / self.decimation,
+            "Valves/travel_per_s": travel.mean() / dt,
+            "Valves/opening": u.abs().mean(),
+            "Command/removed": s["removed"].mean(),
+            "Command/stopped": stopped.float().mean(),
+        }
+
+        # The reference waits for an arm that fell far behind.
+        pose, _ = self.kin.pose_jacobian(s["q"], "pivot")
+        place = pose + limit_gap(self._gap(s, s["q"]), self.gap_limit)
+        s = s | {
+            "u": u,
+            "u_quiet": u_quiet,
+            "errors": errors,
+            "place": place,
+            "failed": torch.zeros_like(stopped),
+        }
+        fresh = self._new_episodes() | {"removed": s["removed"]}
+        s = {k: torch.where(timeout.view(-1, *[1] * (v.dim() - 1)), fresh[k], v) for k, v in s.items()}
+        s, obs = self._command(s)
+        return s, obs["policy"], obs["critic"], reward, timeout, log

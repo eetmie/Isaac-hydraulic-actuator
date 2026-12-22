@@ -6,11 +6,11 @@ import numpy as np
 import pytest
 import torch
 
-from hydraulic_controller.core import DEFAULT_MODEL, HOME, HydraulicPlant
-from hydraulic_controller.kinematics import ExcavatorKinematics
-from hydraulic_controller.observations import MeasuredHistory, SensorObservation, SensorSettings
-from hydraulic_controller.rotation import FixedTipRotation
-from hydraulic_controller.sensors import MOUNT_PITCH, aligned_rates, causal_indices, imu_positions
+from hydraulic_controller_v1.core import DEFAULT_MODEL, HOME, HydraulicPlant
+from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+from hydraulic_controller_v1.observations import MeasuredHistory, SensorObservation, SensorSettings
+from hydraulic_controller_v1.rotation import FixedTipRotation
+from hydraulic_controller_v1.sensors import MOUNT_PITCH, aligned_rates, causal_indices, imu_positions
 
 
 def test_aligned_rates_remove_inherited_link_motion():
@@ -90,7 +90,7 @@ def test_exported_geometry_matches_usd_fk_jacobian_and_collisions(kin):
 
 
 def test_generated_bucket_profile_and_twist_mapping_match_usd(kin):
-    from hydraulic_controller.robot_geometry import RobotKinematics, policy_twist, profile_from_usd
+    from hydraulic_controller_v1.robot_geometry import RobotKinematics, policy_twist, profile_from_usd
 
     source = {
         "robot": {
@@ -132,7 +132,7 @@ def test_rotation_reference_holds_position_and_respects_rate():
 
 
 def test_gyro_environment_uses_shared_measurements(kin):
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     cfg = HydraulicControlEnvCfg(
         num_envs=2, device="cpu", gyro_observations=True, governor_joint_speed_margin=0, randomize=False

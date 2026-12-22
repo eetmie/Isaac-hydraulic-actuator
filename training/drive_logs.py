@@ -29,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from hydraulic_controller.sensors import ROLES, SENSOR_CONTRACT, aligned_rates, imu_positions
+from hydraulic_controller_v1.sensors import ROLES, SENSOR_CONTRACT, aligned_rates, imu_positions
 
 DT = 0.01
 MAX_AGE = 0.03  # same freshness bound as causal_indices

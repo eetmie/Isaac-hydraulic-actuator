@@ -6,7 +6,7 @@ import pytest
 import torch
 import yaml
 
-from hydraulic_controller.smoothness import metrics
+from hydraulic_controller_v1.smoothness import metrics
 from training.policy_rate_comparison import RATES, matched_iterations, rate_settings
 
 

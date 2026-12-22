@@ -1,0 +1,144 @@
+{
+  "dt": 0.01,
+  "target_mode": "delta_velocity",
+  "hist_q": 1,
+  "hist_qdot": 41,
+  "hist_u": 21,
+  "qdot_stride": 1,
+  "u_stride": 3,
+  "hist_q_sec": 0.0,
+  "hist_qdot_sec": 0.4,
+  "hist_u_sec": 0.6000000000000001,
+  "include_q": true,
+  "time_col": "timestamp",
+  "u_cols": [
+    "combined_cmd_lift",
+    "combined_cmd_tilt",
+    "combined_cmd_scoop"
+  ],
+  "q_cols": [
+    "joint_pos_boom",
+    "joint_pos_arm",
+    "joint_pos_bucket",
+    "carriage_pitch"
+  ],
+  "qdot_cols": [
+    "joint_vel_boom",
+    "joint_vel_arm",
+    "joint_vel_bucket",
+    "carriage_pitch_rate"
+  ],
+  "units": {
+    "timestamp_raw": "s",
+    "joint_position": "rad",
+    "joint_velocity": "rad/s",
+    "command": "normalized_-1_to_1"
+  },
+  "model": {
+    "hidden": [
+      776,
+      530,
+      402,
+      23,
+      14
+    ],
+    "activation": "relu",
+    "in_dim": 231,
+    "out_dim": 4,
+    "target": "delta_velocity"
+  },
+  "version": "actuator",
+  "learned_carriage": true,
+  "simulation_joint_names": [
+    "revolute_lift",
+    "revolute_tilt",
+    "revolute_tool",
+    "revolute_carriage_pitch"
+  ],
+  "training": {
+    "dataset_manifest_sha256": "cfeca2199a45ad8c3236e0d898cd710a24f72476147476170276d512d1eadc77",
+    "split_manifest_sha256": "c022e010a9f92131e30b40e112903b5157d7c0d9181243282c83c19dcab06bc2",
+    "seed": 731,
+    "baseline": "models/model_booms",
+    "baseline_fingerprint": {
+      "model_meta.json": "bddf3534cd3b2bff8555cd71f3946dc0f81dc9c736e448a7998963df62714141",
+      "mlp_state_dict.pt": "b848cb29a02c0911872d4b55653e655508f2553d7c903db191925975b1adf1f4",
+      "x_mean.npy": "df1a41e1769cc998733419eb2831d2e79335fcc28c168750b0b09abea0f2df64",
+      "x_std.npy": "4d95bf16f8ee48b1099e7d325b3666d78a0a85f29a0b6bc646b3a09a6b14eb0c",
+      "y_mean.npy": "ded21946e0084648263dff79d16a6f766d022d1879afce667a87231671ebafc6",
+      "y_std.npy": "c63c5d0ddda5e0769da06580f1573e236ba622f9a46d697ed404914d600d6981"
+    },
+    "step": 2500,
+    "label": "actuator",
+    "parent": "models/model_booms",
+    "input_velocity": "gyro",
+    "target_velocity": "gyro",
+    "sensor_contract": {
+      "version": 1,
+      "roles": [
+        "base",
+        "boom",
+        "arm",
+        "bucket"
+      ],
+      "velocity_source": "aligned_y_child_minus_parent",
+      "software_filter": "none",
+      "sampling": "latest_complete_packet_not_after_tick",
+      "bias": "firmware_startup_correction_only",
+      "carriage_pitch_zero_rad": -0.004821687005460262,
+      "mount_pitch_rad": [
+        0.0,
+        0.241728109123881,
+        0.017453221928437734,
+        0.0
+      ]
+    },
+    "development": {
+      "0.01": {
+        "cases": 48,
+        "path_deg": 0.005593298003077507,
+        "endpoint_deg": 0.005593298003077507,
+        "velocity_rmse_rad_s": 0.007366539910435677,
+        "pitch_path_deg": 0.0011046326253563166,
+        "pitch_endpoint_deg": 0.0011046326253563166,
+        "pitch_velocity_rmse_rad_s": 0.001638533198274672
+      },
+      "1": {
+        "cases": 48,
+        "path_deg": 0.2756137251853943,
+        "endpoint_deg": 0.5332093238830566,
+        "velocity_rmse_rad_s": 0.03369474783539772,
+        "pitch_path_deg": 0.008030151948332787,
+        "pitch_endpoint_deg": 0.012102117761969566,
+        "pitch_velocity_rmse_rad_s": 0.0048737903125584126
+      },
+      "10": {
+        "cases": 48,
+        "path_deg": 1.5956902503967285,
+        "endpoint_deg": 3.130748987197876,
+        "velocity_rmse_rad_s": 0.02747238241136074,
+        "pitch_path_deg": 0.061470989137887955,
+        "pitch_endpoint_deg": 0.1025618389248848,
+        "pitch_velocity_rmse_rad_s": 0.005733826197683811
+      },
+      "30": {
+        "cases": 14,
+        "path_deg": 3.5294365882873535,
+        "endpoint_deg": 7.019848823547363,
+        "velocity_rmse_rad_s": 0.024223914369940758,
+        "pitch_path_deg": 0.21334287524223328,
+        "pitch_endpoint_deg": 0.3651837110519409,
+        "pitch_velocity_rmse_rad_s": 0.005278149154037237
+      },
+      "finite": true,
+      "rest10_deg": 0.48256736993789673,
+      "stop_rate_rad_s": 0.0011817048070952296,
+      "rest10_pitch_deg": 0.054828304797410965,
+      "stop_pitch_rate_rad_s": 0.00011580025602597743,
+      "path10_deg": 1.5956902503967285,
+      "pitch_path_deg": 0.061470989137887955
+    },
+    "test_seen": false,
+    "note": "Canonical raw-gyro training; parent's compiled bound is not guaranteed"
+  }
+}

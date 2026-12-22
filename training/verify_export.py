@@ -11,8 +11,8 @@ from types import SimpleNamespace
 import torch
 
 from export_robot_bundle import profile
-from hydraulic_controller.bundle import export_bundle
-from hydraulic_controller.policy import ControllerPolicy
+from hydraulic_controller_v1.bundle import export_bundle
+from hydraulic_controller_v1.policy import ControllerPolicy
 
 
 def main():

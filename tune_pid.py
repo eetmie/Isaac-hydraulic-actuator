@@ -39,11 +39,11 @@ def pid_yaml(gains) -> str:
 
 
 def main(argv=None) -> int:
-    from hydraulic_controller.closed_loop import metrics, plot_report, run_single, write_report
-    from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL
-    from hydraulic_controller.pid import JointPIDController, load_robot_gains
-    from hydraulic_controller.pid_tuning import TuneConfig, breakdown, tune
-    from hydraulic_controller.tasks import PID_JOINTS, WORKING_STARTS, TaskConfig, prepare
+    from hydraulic_controller_v1.closed_loop import metrics, plot_report, run_single, write_report
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL
+    from hydraulic_controller_v1.pid import JointPIDController, load_robot_gains
+    from hydraulic_controller_v1.pid_tuning import TuneConfig, breakdown, tune
+    from hydraulic_controller_v1.tasks import PID_JOINTS, WORKING_STARTS, TaskConfig, prepare
 
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter

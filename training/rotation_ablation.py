@@ -38,7 +38,7 @@ def execute(run):
         excluded = {"model_path", "num_envs", "device", "seed"}
         overrides = [f"{key}={json.dumps(value)}" for key, value in config.items() if key not in excluded]
         command = [
-            ROOT / "train_controller.py",
+            ROOT / "train_controller_v1.py",
             "--model",
             model,
             "--run_name",
@@ -114,7 +114,7 @@ def execute(run):
             f"rotation_{name}",
             [
                 "-m",
-                "hydraulic_controller.rotation_benchmark",
+                "hydraulic_controller_v1.rotation_benchmark",
                 "--checkpoint",
                 checkpoint,
                 "--out",
@@ -171,12 +171,12 @@ def main():
             source.mkdir(exist_ok=True)
             for path in [
                 Path(__file__),
-                ROOT / "train_controller.py",
-                ROOT / "hydraulic_controller/env.py",
-                ROOT / "hydraulic_controller/policy.py",
-                ROOT / "hydraulic_controller/kinematics.py",
-                ROOT / "hydraulic_controller/closed_loop.py",
-                ROOT / "hydraulic_controller/rotation_benchmark.py",
+                ROOT / "train_controller_v1.py",
+                ROOT / "hydraulic_controller_v1/env.py",
+                ROOT / "hydraulic_controller_v1/policy.py",
+                ROOT / "hydraulic_controller_v1/kinematics.py",
+                ROOT / "hydraulic_controller_v1/closed_loop.py",
+                ROOT / "hydraulic_controller_v1/rotation_benchmark.py",
             ]:
                 shutil.copy2(path, source / path.name)
             (out / "source.patch").write_bytes(

@@ -130,7 +130,7 @@ transfer reference on the current geometry, alongside the newly trained policies
 
 The run leaves packaged models unchanged. Multi-day continuation can use a prior
 actuator's `model/latest` with `training.actuator --model`, or a PPO checkpoint
-with `train_controller.py --resume`, in a fresh output directory. Compare the first
+with `train_controller_v1.py --resume`, in a fresh output directory. Compare the first
 night's curves and cross-plant benchmarks before committing days to a recipe.
 
 ## Optional Friday extension

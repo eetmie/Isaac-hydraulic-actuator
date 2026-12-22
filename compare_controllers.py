@@ -34,9 +34,9 @@ def main(argv=None) -> int:
     import torch
     import yaml
 
-    from hydraulic_controller import DEFAULT_CHECKPOINT
-    from hydraulic_controller.benchmark import benchmark_poses
-    from hydraulic_controller.comparison import (
+    from hydraulic_controller_v1 import DEFAULT_CHECKPOINT
+    from hydraulic_controller_v1.benchmark import benchmark_poses
+    from hydraulic_controller_v1.comparison import (
         METRICS,
         compare,
         plot_circles,
@@ -44,12 +44,12 @@ def main(argv=None) -> int:
         summarize_circles,
         write_report,
     )
-    from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.mpc import MPPIConfig, MPPIController
-    from hydraulic_controller.pid import JointPIDController, PidGains, load_robot_gains
-    from hydraulic_controller.policy import ControllerPolicy, PolicyController
-    from hydraulic_controller.tasks import WORKING_STARTS, TaskConfig, prepare
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.mpc import MPPIConfig, MPPIController
+    from hydraulic_controller_v1.pid import JointPIDController, PidGains, load_robot_gains
+    from hydraulic_controller_v1.policy import ControllerPolicy, PolicyController
+    from hydraulic_controller_v1.tasks import WORKING_STARTS, TaskConfig, prepare
 
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -158,7 +158,7 @@ def main(argv=None) -> int:
         kin = ExcavatorKinematics(args.asset, args.device)
         where = {"include_home": False, "start_q": tuple(map(tuple, benchmark_poses(kin, 8).tolist()))}
     if args.task == "lines":
-        from hydraulic_controller.speed_audit import SPEEDS_MM_S, line_duration
+        from hydraulic_controller_v1.speed_audit import SPEEDS_MM_S, line_duration
 
         supplied = args.speeds_mm_s or (SPEEDS_MM_S if args.speed_sweep else None)
         speeds = tuple(v / 1000 for v in supplied) if supplied else TaskConfig.tip_speeds_m_s
@@ -184,7 +184,7 @@ def main(argv=None) -> int:
         }
     sensor_settings = None
     if args.sensor_profile != "standard":
-        from hydraulic_controller.observations import SensorController, SensorSettings
+        from hydraulic_controller_v1.observations import SensorController, SensorSettings
 
         sensor_settings = (
             SensorSettings() if args.sensor_profile == "gyro" else SensorSettings(0.01, 0.006, 0.006, 5)
@@ -223,7 +223,7 @@ def main(argv=None) -> int:
         "mpc": {"model": str(args.mpc_model), **asdict(MPPIConfig(seed=args.seed))},
     }
     if args.smoothness:
-        from hydraulic_controller.smoothness import write_report as write_smoothness
+        from hydraulic_controller_v1.smoothness import write_report as write_smoothness
 
         out_dir.mkdir(parents=True, exist_ok=True)
         info["smoothness"] = write_smoothness(out_dir, prep, traces, policy_rates)
@@ -231,7 +231,7 @@ def main(argv=None) -> int:
         info["circles"] = {name: summarize_circles(prep, traces[name]) for name in traces}
     write_report(out_dir, prep, summaries, terms, info)
     if args.speed_sweep:
-        from hydraulic_controller.speed_audit import write_motion_report, write_speed_report
+        from hydraulic_controller_v1.speed_audit import write_motion_report, write_speed_report
 
         write_motion_report(out_dir, prep, terms, traces)
         write_speed_report(args.out, args.out / "speed_analysis")

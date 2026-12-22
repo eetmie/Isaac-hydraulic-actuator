@@ -7,9 +7,9 @@ import pytest
 import torch
 
 from actuators import HydraulicActuatorNet
-from hydraulic_controller.core import HOME, ControllerSettings, HydraulicModelBatch, HydraulicPlant
-from hydraulic_controller.kinematics import CommandGovernor, ExcavatorKinematics
-from hydraulic_controller.trajectory import (
+from hydraulic_controller_v1.core import HOME, ControllerSettings, HydraulicModelBatch, HydraulicPlant
+from hydraulic_controller_v1.kinematics import CommandGovernor, ExcavatorKinematics
+from hydraulic_controller_v1.trajectory import (
     DrawingSession,
     StrokeFollower,
     StrokeUnreachableError,
@@ -109,7 +109,7 @@ def test_collision_grid_is_conservative(kin, tmp_path):
 @needs_model
 def test_training_environment_steps_and_resets():
     pytest.importorskip("rsl_rl")
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    from hydraulic_controller_v1.env import HydraulicControlEnv, HydraulicControlEnvCfg
 
     cfg = HydraulicControlEnvCfg(num_envs=8, device="cpu", episode_length_s=0.2)
     env = HydraulicControlEnv(cfg)
@@ -134,10 +134,10 @@ def test_packaged_controller_loads_from_any_clone():
     import hashlib
     import json
 
-    from hydraulic_controller.policy import ControllerPolicy
-    from run_controller import resolve_checkpoint
+    from hydraulic_controller_v1.policy import ControllerPolicy
+    from run_controller_v1 import resolve_checkpoint
 
-    historical = ROOT / "models/controller"
+    historical = ROOT / "models/controller_v1"
     manifest = json.loads((historical / "release_manifest.json").read_text())
     for filename, expected in manifest["files"].items():
         assert hashlib.sha256((historical / filename).read_bytes()).hexdigest() == expected
@@ -303,7 +303,7 @@ def test_drawing_window_keeps_rejection_visible_during_telemetry():
     import queue
     import tkinter
 
-    from hydraulic_controller.draw_ui import DrawingWindow
+    from hydraulic_controller_v1.draw_ui import DrawingWindow
 
     outgoing, incoming = queue.Queue(), queue.Queue()
     try:
@@ -336,7 +336,7 @@ def test_drawing_window_speed_slider_sends_only_moved_speeds():
     import queue
     import tkinter
 
-    from hydraulic_controller.draw_ui import DrawingWindow
+    from hydraulic_controller_v1.draw_ui import DrawingWindow
 
     outgoing, incoming = queue.Queue(), queue.Queue()
     try:

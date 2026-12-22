@@ -211,7 +211,9 @@ def export_native_bundle(policy, directory: Path, cases: int = 64, sequence: int
     directory.mkdir(parents=True, exist_ok=False)
     np.savez_compressed(
         directory / NATIVE_ARRAYS,
-        **{k: a.numpy() if a.dtype == torch.bool else a.numpy().astype(np.float32) for k, a in arrays.items()},
+        **{
+            k: a.numpy() if a.dtype == torch.bool else a.numpy().astype(np.float32) for k, a in arrays.items()
+        },
     )
     contract = copy.deepcopy(policy.contract)
     contract.pop("asset_path", None)

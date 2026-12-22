@@ -24,10 +24,10 @@ sys.path.insert(0, str(ROOT))
 def main(argv=None) -> int:
     import torch
 
-    from hydraulic_controller.benchmark import PLANTS
-    from hydraulic_controller.core import DEFAULT_ASSET, DEFAULT_MODEL
-    from hydraulic_controller.kinematics import ExcavatorKinematics
-    from hydraulic_controller.speed_limits import (
+    from hydraulic_controller_v1.benchmark import PLANTS
+    from hydraulic_controller_v1.core import DEFAULT_ASSET, DEFAULT_MODEL
+    from hydraulic_controller_v1.kinematics import ExcavatorKinematics
+    from hydraulic_controller_v1.speed_limits import (
         PID_JOINTS,
         SpeedMapConfig,
         direction_name,

@@ -11,9 +11,9 @@ from pathlib import Path
 
 from filelock import FileLock
 
-from hydraulic_controller import DEFAULT_CHECKPOINT
-from hydraulic_controller.core import model_fingerprint, sha256
-from hydraulic_controller.policy import ControllerPolicy
+from hydraulic_controller_v1 import DEFAULT_CHECKPOINT
+from hydraulic_controller_v1.core import model_fingerprint, sha256
+from hydraulic_controller_v1.policy import ControllerPolicy
 from training.overnight import ROOT, Run, prevent_sleep, write_json
 from training.policy_rate_comparison import aggregate
 
@@ -86,7 +86,7 @@ def execute(run):
                     f"rotation_{name}",
                     [
                         "-m",
-                        "hydraulic_controller.rotation_benchmark",
+                        "hydraulic_controller_v1.rotation_benchmark",
                         "--checkpoint",
                         plan["checkpoints"][str(seed)],
                         "--model",

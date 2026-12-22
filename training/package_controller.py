@@ -9,8 +9,8 @@ from pathlib import Path
 
 import yaml
 
-from hydraulic_controller.core import model_fingerprint, portable_path, resolve_path, sha256
-from hydraulic_controller.policy import ControllerPolicy
+from hydraulic_controller_v1.core import model_fingerprint, portable_path, resolve_path, sha256
+from hydraulic_controller_v1.policy import ControllerPolicy
 
 
 def package(checkpoint: Path, out: Path, model_out: Path, *, source_run: str, selection: str) -> Path:

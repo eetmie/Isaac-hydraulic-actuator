@@ -1,247 +1,208 @@
-"""Train the hydraulic pivot-velocity controller with RSL-RL PPO on the learned actuator plant.
+"""Train the hydraulic valve controller on the learned actuator model; no simulator is launched.
 
-No simulator is launched: the frozen actuator MLP is the plant, and thousands of environments run as batched
-Torch on the GPU. From the Isaac Lab root::
+From the Isaac Lab root::
 
-    uv run python scripts/Isaac-hydraulic-actuator/train_controller.py --actuator-run scripts/Isaac-hydraulic-actuator/runs/actuator
+    uv run python scripts/Isaac-hydraulic-actuator/train_controller.py --name my_controller
 
-Checkpoints land in ``logs/rsl_rl/hydraulic_controller/<time>_<run_name>/`` next to ``controller_contract.json``,
-which ``run_controller.py`` uses to rebuild the exact plant, kinematics and observation layout.
+By default the reward is differentiated through the actuator network (``hydraulic_controller/gradient.py``);
+``--method ppo`` uses RSL-RL's PPO instead. Any setting of the environment (``hydraulic_controller/env.py``) or of the
+method can be changed with ``--set``, e.g. ``--set policy_hz=50 travel_cost=0.1 disturbances.joint_speed=0.3
+noise=0.05`` or, for PPO, ``algorithm.entropy_coef=0.001``. Checkpoints are benchmarked on constant-speed circles
+while training; ``best.pt`` is the one with the lowest score.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
-import json
-import sys
+import dataclasses
+import os
+import shutil
 import time
-from dataclasses import asdict
-from datetime import datetime
 from pathlib import Path
 
+# Every training compiles its own few hundred MB of kernels; the default place for them, /tmp, is often in memory.
+# Importing PyTorch's compiler already fixes the place, so this comes before the other imports.
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(Path(__file__).resolve().parent / "runs/torch_cache"))
+
+import torch
+import yaml
+
+from hydraulic_controller import gradient
+from hydraulic_controller.benchmark import evaluate, format_table, save
+from hydraulic_controller.env import EnvCfg, HydraulicEnv
+from hydraulic_controller.policy import ControllerPolicy, portable, write_contract
+
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
 
 
-def tracking_point(resume: str | Path | None = None, requested: str | None = None) -> str:
-    """Default new policies to the pivot; resuming must preserve the checkpoint's observation semantics."""
-    from hydraulic_controller.kinematics import TRACKED_POINTS
-
-    saved = None
-    if resume is not None:
-        contract = json.loads((Path(resume).parent / "controller_contract.json").read_text())
-        saved = contract.get("tracked_point", "tip")
-    point = requested if requested is not None else (saved if saved is not None else "pivot")
-    if point not in TRACKED_POINTS:
-        raise ValueError(f"Unknown tracking point: {point!r}")
-    if saved is not None and point != saved:
-        raise ValueError(
-            f"Cannot resume a {saved}-tracking checkpoint with {point} observations; train from scratch"
-        )
-    return point
-
-
-def agent_config(args, policy_hz: int) -> dict:
-    """RSL-RL runner configuration; discounting is defined in seconds so other policy rates stay comparable."""
-    steps = max(1, round(args.rollout_s * policy_hz))
-    time_scale = 20.0 / policy_hz
+def ppo_cfg(policy_hz: int) -> dict:
+    """RSL-RL settings; discounting and rollout length are defined in seconds so all policy rates compare."""
+    rate = 20 / policy_hz
+    network = {"class_name": "MLPModel", "activation": "elu", "obs_normalization": True}
+    noise = {
+        "class_name": "GaussianDistribution",
+        "init_std": 0.5,
+        "std_type": "scalar",
+        "std_range": [0.1, 1.0],
+    }
     return {
-        "class_name": "OnPolicyRunner",
-        "seed": args.seed,
-        "device": args.device,
-        "num_steps_per_env": steps,
-        "max_iterations": args.max_iterations,
-        "save_interval": args.save_interval,
-        "experiment_name": "hydraulic_controller",
-        "run_name": args.run_name,
+        "num_steps_per_env": round(1.2 * policy_hz),
         "logger": "tensorboard",
-        "check_for_nan": True,
+        "check_for_nan": False,  # the check would synchronize every step
         "multi_gpu": None,
         "obs_groups": {"actor": ["policy"], "critic": ["critic"]},
-        "actor": {
-            "class_name": "MLPModel",
-            "hidden_dims": list(args.actor_dims),
-            "activation": args.activation,
-            "obs_normalization": True,
-            "distribution_cfg": {
-                "class_name": "GaussianDistribution",
-                "init_std": args.init_std,
-                "std_type": "scalar",
-            },
-        },
-        "critic": {
-            "class_name": "MLPModel",
-            "hidden_dims": list(args.critic_dims),
-            "activation": args.activation,
-            "obs_normalization": True,
-            "distribution_cfg": None,
-        },
+        "actor": network | {"hidden_dims": [128, 128], "distribution_cfg": noise | {"learn_std": True}},
+        "critic": network | {"hidden_dims": [256, 256], "distribution_cfg": None},
         "algorithm": {
             "class_name": "PPO",
             "num_learning_epochs": 5,
             "num_mini_batches": 4,
-            "learning_rate": args.learning_rate,
-            "schedule": args.lr_schedule,
-            "gamma": 0.99**time_scale,
-            "lam": 0.95**time_scale,
-            "entropy_coef": args.entropy_coef,
+            "learning_rate": 1.0e-3,
+            "schedule": "adaptive",
             "desired_kl": 0.01,
-            "max_grad_norm": 1.0,
-            "optimizer": "adam",
+            "gamma": 0.99**rate,
+            "lam": 0.95**rate,
+            "entropy_coef": 0.002,
+            "clip_param": 0.2,
             "value_loss_coef": 1.0,
             "use_clipped_value_loss": True,
-            "clip_param": 0.2,
-            "normalize_advantage_per_mini_batch": False,
-            "share_cnn_encoders": False,
+            "max_grad_norm": 1.0,
             "rnd_cfg": None,
             "symmetry_cfg": None,
         },
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--run_name", default="controller")
-    parser.add_argument("--num_envs", type=int, default=4096)
-    parser.add_argument("--max_iterations", type=int, default=1500)
-    parser.add_argument(
-        "--max_seconds", type=float, help="Stop at a saved checkpoint after this training wall time"
-    )
-    parser.add_argument("--log_dir", type=Path, help="Explicit output directory for an unattended run")
-    parser.add_argument("--save_interval", type=int, default=100)
-    parser.add_argument("--policy_hz", type=int, default=20, help="Policy rate; must divide 100 Hz.")
-    parser.add_argument("--rollout_s", type=float, default=1.2, help="PPO rollout length per env [s].")
-    parser.add_argument("--curriculum_iterations", type=int, default=300)
-    parser.add_argument("--entropy_coef", type=float, default=0.002)
-    parser.add_argument("--learning_rate", type=float, default=1e-3)
-    parser.add_argument("--lr_schedule", choices=("adaptive", "fixed"), default="adaptive")
-    parser.add_argument(
-        "--init_std", type=float, default=0.5, help="Initial exploration noise std of the valve actions."
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--actor_dims", type=int, nargs="+", default=[128, 128], help="Actor hidden layer widths."
-    )
-    parser.add_argument(
-        "--critic_dims", type=int, nargs="+", default=[256, 256], help="Critic hidden layer widths."
-    )
-    parser.add_argument("--activation", default="tanh", help="Hidden activation of actor and critic.")
-    parser.add_argument("--device", default="cuda:0")
-    model_source = parser.add_mutually_exclusive_group()
-    model_source.add_argument(
-        "--actuator-run", type=Path, help="Use the verified selected MLP from this actuator training run"
-    )
-    model_source.add_argument("--model", type=Path, help="Use an explicit actuator model directory")
-    parser.add_argument("--no_randomize", action="store_true", help="Disable plant perturbations and noise.")
-    parser.add_argument("--resume", help="Checkpoint to continue from (weights and optimizer).")
-    parser.add_argument(
-        "--set", nargs="*", default=[], metavar="KEY=VALUE", help="Override HydraulicControlEnvCfg fields."
-    )
-    args = parser.parse_args()
-    if args.learning_rate <= 0:
-        parser.error("--learning_rate must be positive")
-    if args.max_seconds is not None and args.max_seconds <= 0:
-        parser.error("--max_seconds must be positive")
-    if args.save_interval <= 0:
-        parser.error("--save_interval must be positive")
+def _replaced(target, key: str, value):
+    """Copy of nested settings with the one at the dotted ``key`` changed."""
+    head, _, rest = key.partition(".")
+    table = target if isinstance(target, dict) else vars(target)
+    if head not in table:
+        raise KeyError(f"Unknown setting {head}")
+    old = table[head]
+    if rest:
+        value = _replaced(old, rest, value)
+    elif old is not None:
+        value = type(old)(value)  # YAML reads 3e-4 as text and tuples as lists
+    return table | {head: value} if isinstance(target, dict) else dataclasses.replace(target, **{head: value})
 
-    import torch
-    import yaml
+
+def settings(method: str, items: list[str]) -> tuple[EnvCfg, gradient.GradientCfg | dict]:
+    """Settings of the environment and the method, with KEY=VALUE pairs applied."""
+    values = {key: yaml.safe_load(text) for key, _, text in (item.partition("=") for item in items)}
+    if (
+        method == "ppo"
+    ):  # needs many machines: with fewer, the GPU mostly waits for the CPU to launch its kernels
+        env_cfg, agent = EnvCfg(num_envs=16384), ppo_cfg(values.get("policy_hz", EnvCfg.policy_hz))
+    else:
+        env_cfg, agent = EnvCfg(), gradient.GradientCfg()
+    for key, value in values.items():
+        if hasattr(env_cfg, key.partition(".")[0]):
+            env_cfg = _replaced(env_cfg, key, value)
+        else:
+            agent = _replaced(agent, key, value)
+    return env_cfg, agent
+
+
+class Recorder:
+    """Benchmarks checkpoints while training and keeps the best one."""
+
+    def __init__(self, env: HydraulicEnv, actor: dict, directory: Path):
+        self.env, self.actor, self.directory = env, actor, directory
+        self.best, self.started = {"score": float("inf")}, time.time()
+        write_contract(directory, env, actor)
+
+    def __call__(self, path: Path, iteration: int, writer) -> None:
+        cfg = self.env.cfg
+        result = evaluate(ControllerPolicy(path, cfg.device, cfg.model))
+        result |= {"iteration": iteration, "elapsed_s": time.time() - self.started}
+        save(result, self.directory / f"eval/{iteration}.json")
+        for plant, table in result["tables"].items():
+            for row in table:
+                for key in ("ripple_pct", "path_rms_mm", "travel_per_s"):
+                    writer.add_scalar(
+                        f"Benchmark_{plant}/{key}_{row['speed_mm_s']:03.0f}", row[key], iteration
+                    )
+        writer.add_scalar("Benchmark/score", result["score"], iteration)
+        if result["score"] < self.best["score"]:
+            self.best = result
+            shutil.copyfile(path, self.directory / "best.pt")
+            save(result, self.directory / "best.json")
+            write_contract(self.directory, self.env, self.actor, result["smooth_range_mm_s"])
+        print(f"iteration {iteration}: score {result['score']:.3f}", flush=True)
+
+
+def train_gradient(env: HydraulicEnv, cfg, directory: Path, resume, interval: int, iterations: int) -> dict:
+    from torch.utils.tensorboard import SummaryWriter
+
+    actor, critic, actor_settings = gradient.networks(env, cfg)
+    if resume:
+        state = torch.load(resume, map_location=env.device, weights_only=True)
+        actor.load_state_dict(state["actor_state_dict"])
+        critic.load_state_dict(state["critic_state_dict"])
+    recorder, writer = Recorder(env, actor_settings, directory), SummaryWriter(directory)
+
+    def report(iteration: int, log: dict) -> None:
+        if iteration % 20 == 0:
+            for key, value in log.items():
+                writer.add_scalar(key, value, iteration)
+        if iteration % interval == 0 or iteration == iterations:
+            path = directory / "last.pt"
+            state = {"actor_state_dict": actor.state_dict(), "critic_state_dict": critic.state_dict()}
+            torch.save(state | {"iter": iteration}, path)
+            recorder(path, iteration, writer)
+
+    gradient.train(env, cfg, actor, critic, iterations, report, scale_inputs=not resume)
+    return recorder.best
+
+
+def train_ppo(env: HydraulicEnv, cfg: dict, directory: Path, resume, interval: int, iterations: int) -> dict:
     from rsl_rl.runners import OnPolicyRunner
 
-    from hydraulic_controller.core import model_fingerprint, sha256
-    from hydraulic_controller.env import HydraulicControlEnv, HydraulicControlEnvCfg
+    recorder = Recorder(env, {k: v for k, v in cfg["actor"].items() if k != "class_name"}, directory)
 
-    actuator_training = None
-    if args.actuator_run:
-        selection_path = args.actuator_run / "selection.json"
-        selection = json.loads(selection_path.read_text())
-        args.model = Path(selection["selected"])
-        if model_fingerprint(args.model) != selection["selected_fingerprint"]:
-            raise ValueError("Selected actuator changed since MLP selection; use the original artifact")
-        actuator_training = {
-            "selection_sha256": sha256(selection_path),
-            "dataset_manifest_sha256": selection["dataset_manifest_sha256"],
-            "split_manifest_sha256": selection["split_manifest_sha256"],
-        }
-
-    agent = agent_config(args, args.policy_hz)
-    cfg = HydraulicControlEnvCfg(
-        num_envs=args.num_envs,
-        device=args.device,
-        seed=args.seed,
-        policy_hz=args.policy_hz,
-        randomize=not args.no_randomize,
-        curriculum_steps=args.curriculum_iterations * agent["num_steps_per_env"],
-        tracked_point=tracking_point(args.resume),
-    )
-    for item in args.set:
-        key, _, value = item.partition("=")
-        if key == "model_path" and args.model is not None:
-            parser.error("Use either --set model_path or --model/--actuator-run")
-        if not hasattr(cfg, key):
-            parser.error(f"Unknown environment field: {key}")
-        setattr(cfg, key, type(getattr(cfg, key))(yaml.safe_load(value)))
-    cfg.tracked_point = tracking_point(args.resume, cfg.tracked_point)
-    if args.model is not None:
-        cfg.model_path = str(args.model.resolve())
-
-    torch.backends.cuda.matmul.allow_tf32 = True
-    env = HydraulicControlEnv(cfg)
-    log_dir = args.log_dir or (
-        ROOT / "logs/rsl_rl/hydraulic_controller" / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{args.run_name}"
-    )
-    (log_dir / "params").mkdir(parents=True, exist_ok=True)
-    (log_dir / "params/agent.yaml").write_text(yaml.safe_dump(agent, sort_keys=False))
-    (log_dir / "params/env.yaml").write_text(
-        yaml.safe_dump(json.loads(json.dumps(asdict(cfg))), sort_keys=False)
-    )
-    contract = env.contract()
-    if actuator_training is not None:
-        contract["actuator_training"] = actuator_training
-    (log_dir / "controller_contract.json").write_text(json.dumps(contract, indent=2) + "\n")
-    print(f"[INFO] Logging to {log_dir}")
-    print(
-        f"[INFO] {cfg.num_envs} envs at {cfg.policy_hz} Hz, {agent['num_steps_per_env']} steps/env per iteration, "
-        f"observation {env.get_observations()['policy'].shape[1]}, randomize={cfg.randomize}"
-    )
-
-    class TrainingTimeLimit(Exception):
-        pass
-
-    class BudgetRunner(OnPolicyRunner):
+    class Runner(OnPolicyRunner):
         def save(self, path, infos=None):
             super().save(path, infos)
-            if args.max_seconds is not None and time.monotonic() - started >= args.max_seconds:
-                raise TrainingTimeLimit
+            recorder(path, self.current_learning_iteration, self.logger.writer)
 
-    runner = BudgetRunner(env, copy.deepcopy(agent), str(log_dir), device=args.device)
-    runner.logger.git_status_repos.append(__file__)
-    if args.resume:
-        runner.load(args.resume)
-    started = time.monotonic()
-    reason = "iterations"
-    try:
-        runner.learn(args.max_iterations, init_at_random_ep_len=True)
-    except TrainingTimeLimit:
-        reason = "time_budget"
-        runner.logger.stop_logging_writer()
-        print("[INFO] Time budget reached; checkpoint and optimizer saved", flush=True)
-    (log_dir / "training_result.json").write_text(
-        json.dumps(
-            {
-                "reason": reason,
-                "iteration": runner.current_learning_iteration,
-                "elapsed_s": time.monotonic() - started,
-                "checkpoint": str((log_dir / f"model_{runner.current_learning_iteration}.pt").resolve()),
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    return 0
+    cfg = cfg | {"seed": env.cfg.seed, "save_interval": interval}
+    runner = Runner(env, cfg, str(directory), device=env.device)
+    if resume:
+        runner.load(str(resume))
+    runner.learn(iterations, init_at_random_ep_len=True)
+    return recorder.best
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--name", default="controller", help="Run directory below --out")
+    parser.add_argument("--out", type=Path, default=ROOT / "runs/controllers")
+    parser.add_argument("--method", choices=("gradient", "ppo"), default="gradient")
+    parser.add_argument("--iterations", type=int, default=6000, help="1000 are enough for PPO")
+    parser.add_argument("--interval", type=int, default=500, help="Iterations between benchmarks")
+    parser.add_argument("--resume", type=Path, help="Checkpoint of the same method to continue from")
+    parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE")
+    args = parser.parse_args()
+
+    torch.set_float32_matmul_precision("high")
+    env_cfg, agent = settings(args.method, args.set)
+    env, directory, started = HydraulicEnv(env_cfg), args.out / args.name, time.time()
+    directory.mkdir(parents=True, exist_ok=True)
+    record = {
+        "method": args.method,
+        "iterations": args.iterations,
+        "env": dataclasses.asdict(env_cfg)
+        | {"model": portable(env_cfg.model), "asset": portable(env_cfg.asset)},
+        "agent": agent if isinstance(agent, dict) else dataclasses.asdict(agent),
+    }
+    (directory / "config.yaml").write_text(yaml.safe_dump(record))
+    train = train_ppo if args.method == "ppo" else train_gradient
+    best = train(env, agent, directory, args.resume, args.interval, args.iterations)
+    print(f"[{args.name}] best score {best['score']:.3f} at iteration {best['iteration']}")
+    print(f"[{args.name}] smooth range {best['smooth_range_mm_s']} mm/s, {time.time() - started:.0f} s")
+    print(format_table(best["tables"]["disturbed"]))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

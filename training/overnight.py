@@ -83,7 +83,7 @@ def make_schedule(plan, out, started):
 
 def reference_controller(out):
     """Stage the historical controller with its exact pinned asset from Git history."""
-    source = ROOT / "models/controller"
+    source = ROOT / "models/controller_v1"
     contract = json.loads((source / "controller_contract.json").read_text())
     asset = ROOT / contract["asset_path"]
     if hashlib.sha256(asset.read_bytes()).hexdigest() == contract["asset_sha256"]:
@@ -422,7 +422,7 @@ class Run:
                 if best.resolve() != deployed.resolve():
                     settings.append(f"extra_model_paths=[{deployed.as_posix()}]")
                 command = [
-                    ROOT / "train_controller.py",
+                    ROOT / "train_controller_v1.py",
                     "--model",
                     best,
                     "--run_name",

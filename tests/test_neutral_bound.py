@@ -5,7 +5,7 @@ import shutil
 import pytest
 import torch
 
-from hydraulic_controller.core import DEFAULT_MODEL
+from hydraulic_controller_v1.core import DEFAULT_MODEL
 
 pytestmark = pytest.mark.skipif(not DEFAULT_MODEL.exists(), reason="actuator model missing")
 

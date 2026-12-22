@@ -29,7 +29,7 @@ control worked. Speed surges at about 1 Hz on the machine and, about half as lar
 below apply to tip policies on the frozen Python stack.
 
 Train an actuator with `training.prepare` and `training.actuator`, then pass its
-run directory to `train_controller.py --actuator-run`. The saved PPO checkpoint
+run directory to `train_controller_v1.py --actuator-run`. The saved PPO checkpoint
 contains a contract for the selected actuator, USD geometry, observation layout
 and timing. The loader checks the actuator and USD hashes before inference.
 Use a checkpoint from the new run when either artifact has changed; the packaged
@@ -41,15 +41,15 @@ old contracts that omit the field and mean tip tracking. A conflicting
 From the Isaac Lab root, play back a checkpoint:
 
 ```bash
-uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py \
-    --checkpoint scripts/Isaac-hydraulic-actuator/logs/rsl_rl/hydraulic_controller/<run>/model_<iteration>.pt \
+uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller_v1.py \
+    --checkpoint scripts/Isaac-hydraulic-actuator/logs/rsl_rl/hydraulic_controller_v1/<run>/model_<iteration>.pt \
     --mode draw
 ```
 
 For a checkout outside Isaac Lab, run from the actuator repository in PowerShell:
 
 ```powershell
-uv run --project "$HOME/IsaacLab" --extra isaacsim python .\run_controller.py --mode draw --viz kit
+uv run --project "$HOME/IsaacLab" --extra isaacsim python .\run_controller_v1.py --mode draw --viz kit
 ```
 
 This selects Isaac Lab's managed environment while retaining the actuator
@@ -71,7 +71,7 @@ uv run --project ../.. python export_robot_bundle.py profile \
     --source_profile /path/to/kaivuriprokkis/configuration_files/profiles/jetson \
     --robot jetson_bucket --out /path/to/kaivuriprokkis/configuration_files/profiles/jetson_bucket
 uv run --project ../.. python export_robot_bundle.py export \
-    --checkpoint logs/rsl_rl/hydraulic_controller/<run>/model_<iteration>.pt \
+    --checkpoint logs/rsl_rl/hydraulic_controller_v1/<run>/model_<iteration>.pt \
     --robot_repo /path/to/kaivuriprokkis --robot jetson_bucket --out runs/robot_bundle
 ```
 
