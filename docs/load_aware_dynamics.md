@@ -4,6 +4,21 @@ Status: proposed extension to the current free-motion plant. Compare PD tracking
 
 The plant supports controller training, PID/MPC tuning, contact-task evaluation and visual policy training. The learned dynamics model predicts machine motion; a policy or controller trained against it produces commands for the real machine. Runtime-contract parity and hardware validation remain separate requirements, described in [robot deployment](robot_deployment.md). Command-replay accuracy alone does not establish controller transfer.
 
+## Known gap: the controller does not fight when stuck (2026-12-22)
+
+In the digging demo (`run_digging.py`, branch `digging-demo`), the released 20 Hz controller does not push harder once the soil holds it. In a stalled loam scoop (seed 0, scoop 2) the boom and bucket had no speed left, yet the commands stayed at about 20 % boom, -5 % arm and 47 % bucket for some 7 s, until the scoop gave up. This is one inspected scoop, not a statistic.
+
+Likely reasons:
+
+- It was trained without soil: `contact` is not among the disturbances in `models/controller/config.yaml`.
+- It has no integral term or long memory. The position error it sees is capped at 29 mm (`gap_limit`) and its history covers 0.6 s, so a stuck arm soon gives constant inputs and with them a constant command.
+
+Before retraining:
+
+- The optional `contact` disturbance exists, but the commit that added it (`c72b3e8`) notes that training with it gained too little. More of the same may not be enough; an error integral or time-stuck input, or a longer history, is worth trying.
+- The demo cannot reward fighting at a full stall: its load model sets the joint speed to zero whatever the command. Force has to depend on the valve command before a harder push can free the bucket there.
+- Pushing harder is not always right. Backing off or lifting out are alternatives, and the machine's pressure limits are not known.
+
 ## Recommendation
 
 Keep the existing pretrained hydraulic model as the baseline. First compare **improved PD tracking** with an **analytical force-to-motion correction**, using identical real ROS-bag trials. The full [force-coupling comparison and simulation-only proof of concept](force_coupling_comparison.md) defines that experiment, including gain mathematics, reference windup, gravity/rocking ownership and staged validation. Neither candidate is presumed more accurate.
