@@ -150,10 +150,8 @@ class Window:
         )
         if digging.trace and digging.step % round(self.LOG_S / DT) < round(SOIL_DT / DT):
             new = len(digging.trace) == 1
-            *_, error, _, boom, arm, bucket = digging.trace[-1]
-            viewer.log_scalar("path error [mm]", 1000 * error, clear=new)
+            viewer.log_scalar("path error [mm]", 1000 * digging.trace[-1][3], clear=new)
             viewer.log_scalar("soil force on the bucket [N]", digging.force, clear=new)
-            viewer.log_scalar("speed left of the slowest joint [%]", 100 * min(boom, arm, bucket), clear=new)
             viewer.log_scalar("real-time factor", self.pace)
         viewer.end_frame()
 
@@ -164,11 +162,10 @@ class Window:
         imgui.set_next_window_pos(corner, imgui.Cond_.first_use_ever)
         imgui.set_next_window_size(imgui.ImVec2(width, 250 * scale), imgui.Cond_.first_use_ever)
         if imgui.begin("Scoop path")[0] and implot.begin_plot(
-            "##path", imgui.ImVec2(-1, -1), implot.Flags_.equal
+            "##path", imgui.ImVec2(-1, -1), implot.Flags_.equal | implot.Flags_.no_legend
         ):
             # Mirrored, to match the camera: the machine is on the right.
             implot.setup_axes("x [mm]", "z [mm]", implot.AxisFlags_.invert)
-            implot.setup_legend(implot.Location_.south, implot.LegendFlags_.horizontal)
             implot.setup_axes_limits(*(1000 * BOX[0]), -200, 80, implot.Cond_.once)
             x = np.linspace(*BOX[0], 80)
             self._line("soil at the start", 1000 * x, 1000 * digging.surface(x), GROUND, 1.5)
