@@ -35,7 +35,7 @@ import torch.nn as nn
 # Both supported activations are parameterless, so
 # the nn.Sequential numbering -- and hence the state_dict keys loaded below with
 # strict=True -- is the same whichever is used.
-ACTIVATIONS = {"relu": nn.ReLU, "tanh": nn.Tanh}
+ACTIVATIONS = {"relu": nn.ReLU, "elu": nn.ELU, "tanh": nn.Tanh}
 
 
 class MLP(nn.Module):

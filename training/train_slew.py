@@ -617,7 +617,6 @@ def main():
         selection_step=metrics["selection_step"],
         dataset_sha256=_digest_file(dataset_manifest) if dataset_manifest.is_file() else None,
         split_manifest_sha256=_digest_file(args.prepared / "split_manifest.json"),
-        prepared=str(args.prepared.resolve()),
         split_chunks={split: data_summary[split]["chunks"] for split in SPLITS},
         split_rows={split: data_summary[split]["rows"] for split in SPLITS},
         split_eval_windows={split: data_summary[split]["windows"] for split in SPLITS},
