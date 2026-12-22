@@ -1,9 +1,9 @@
 # Learned hydraulic actuators for Isaac Lab
 
 A small excavator in Isaac Lab driven by learned hydraulics. An **actuator MLP** (`model_booms`) predicts
-boom, arm, bucket and carriage-pitch motion from valve commands at 100 Hz, and a **PPO controller**
-trained on that plant turns bucket velocity requests into valve commands. The same controller runs on
-the real machine. A separate **slew MLP** (`model_slew`) is included with its trainer.
+boom, arm, bucket and carriage-pitch motion from valve commands at 100 Hz, and a **valve controller**
+trained on that plant moves the bucket edge along a path at a constant speed. A separate **slew MLP**
+(`model_slew`) is included with its trainer.
 
 Idea from Egli, P. and Hutter, M. (2020) 'Towards RL-Based Hydraulic Excavator Automation'. Great paper!
 
@@ -17,45 +17,66 @@ uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.p
 ```
 
 The first run downloads Isaac Sim (about 20 GB). Draw a stroke in the drawing window and the bucket edge
-follows it; the speed slider sets the cruise speed. Draw mode holds the starting bucket angle, so the
-window shades what the arm cannot reach, and rejected strokes say why.
+follows it; the slider sets the cruise speed. Draw mode holds the starting bucket angle, so the window
+shades what the arm cannot reach, and rejected strokes say why. `--mode circle` drives a circle instead.
 
-Other modes: `--mode circle` drives a circle automatically, and `--mode benchmark --viz none` scores the
-controller headless on held commands, 50 mm circles and lines, under nominal and perturbed valves
-(results under `runs/controller_benchmark`). Pass `--checkpoint path/to/model_N.pt` to run your own policy.
+## Benchmark
 
-## How good is it?
+```bash
+uv run python scripts/Isaac-hydraulic-actuator/run_controller.py --mode benchmark
+```
 
-![Free-running booms model rollouts against recorded IMU angles](media/actuator_rollout.png)
+The benchmark needs no simulator. It drives circles at 5 to 60 mm/s, on the nominal machine and with
+disturbances, and scores how even the edge speed is, how far the edge is from the path and how much the
+valves move (lower is better). It also reports the range of speeds that are about as smooth as the best one.
+`--checkpoint` scores your own policy, `--pid` the joint PID of the real machine, `--model` runs the
+controller on another actuator MLP.
 
-Three 10-second windows from held-out recordings. The actuator MLP gets the recorded valve commands and
-feeds back its own predictions, with **no measured-state correction** after the start.
+| 30 to 60 mm/s, with disturbances | Speed ripple | Path error (RMS) | Largest bucket error | Valve travel | Score |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Packaged controller** | **24 %** | **4.8 mm** | **2.5°** | **1.12 /s** | **1.72** |
+| Previous controller (PPO on two actuator MLPs) | 35 % | 5.6 mm | 3.1° | 1.21 /s | 2.30 |
+| Joint PID of the real machine | 51 % | 7.4 mm | 5.1° | 1.29 /s | 2.75 |
+
+Ripple is the RMS deviation of the edge speed from the requested one, valve travel counts full strokes of all three
+valves, and the score also covers 5 to 20 mm/s. Without disturbances the packaged controller has about 9 % ripple at
+20 to 60 mm/s. Delays, valve and sensor errors raise it to 11 %; most of the rest comes from the random kicks that
+stand for motion the actuator MLP cannot predict. Slow motion is relatively less even: 40 to 60 mm/s is the
+smooth range.
+
+All of this is simulation. The new controller has not run on the real machine yet.
+
+## The actuator MLP
+
+![Predicted and recorded joint angles over 10 s](media/actuator_rollout.png)
+
+For each held-out recording, the 10-second window with the median error. The MLP gets the recorded valve
+commands and feeds back its own predictions, with **no correction** after the start.
 
 | Held-out path error | 1 s | 10 s | 30 s |
 | --- | ---: | ---: | ---: |
-| `model_booms` (boom, arm, bucket) | 0.41° | 2.31° | 4.65° |
+| `model_booms` (boom, arm, bucket) | 0.34° | 3.07° | 6.84° |
+| its predecessor, same windows | 0.50° | 4.18° | 7.81° |
 | `model_slew` | | 3.0° | |
 
-Booms: mean boom/arm/bucket path error over 200 windows from 4 recordings the model never saw. Slew: mean
-over 10-second windows of separate digging recordings with the arm moving. Errors are relative to
-hobby-grade, uncalibrated ISM330 IMUs, not external ground truth.
-
-## Included models
+Booms: mean over 48 windows (19 for 30 s) of three recordings outside the training data. They helped to
+choose between candidate models, so expect slightly larger errors on new ones. Slew: 10-second windows of separate digging
+recordings with the arm moving. Errors are relative to hobby-grade, uncalibrated ISM330 IMUs, not external
+ground truth. At zero valves the MLP drifts by 0.4° in 10 s.
 
 | Directory | What | Parameters |
 | --- | --- | ---: |
 | `models/model_booms` | Actuator MLP: boom, arm, bucket, carriage pitch (776/530/402/23/14, ReLU) | 815k |
-| `models/model_booms_v5` | Older actuator MLP, used only as a second PPO training plant | 696k |
 | `models/model_slew` | Slew MLP (64/64, tanh) | 6k |
-| `models/controller` | PPO valve controller (actor 128/128, tanh, 20 Hz), the one running on the real machine | 40k |
+| `models/controller` | Valve controller (actor 128/128, ELU, 20 Hz) | 40k |
 
 Each actuator directory holds its weights, normalization arrays, metadata and a SHA-256 release manifest.
-The controller's `controller_contract.json` pins the exact actuator and USD it was trained with, and its
-`params/` holds the full training configuration.
+`model_booms/poses.npy` lists arm poses it has enough data for; controllers train and are benchmarked only there.
+`controller_contract.json` pins the actuator, USD, observations and speed range of the controller.
 
 ## Train your own
 
-**Actuator MLPs.** The dataset is on Hugging Face:
+The dataset is on Hugging Face:
 [eetmie/excavator-hydraulic-actuator](https://huggingface.co/datasets/eetmie/excavator-hydraulic-actuator).
 From this repository's directory (about 300 MB):
 
@@ -65,51 +86,49 @@ uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --rep
     --local-dir dataset/complete_dataset
 
 uv run --project ../.. python -m training.prepare --out runs/booms
-uv run --project ../.. python -m training.train_booms train --out runs/booms --scratch
+uv run --project ../.. python -m training.train_booms train --out runs/booms --scratch --pretrain_steps 20000 \
+    --steps 5000 --batch 1024 --lr 3e-4 --lr_schedule cosine --pose_noise 0.1
 uv run --project ../.. python -m training.train_slew --out runs/slew
 ```
 
-Slew training consumes the prepared recording/collection-group train/dev/test split (no per-chunk
-temporal tail holdout). Checkpoint selection uses the separate dev split, whose chunks must be long
-enough for 10 s free-run windows; the test split is counted and reported but not used for selection.
+`prepare --live DIR...` adds logged closed-loop runs of the robot (`ticks.csv`), and `--dev-groups` and
+`--test-groups` hold recordings out. The development split selects the checkpoint, the test split decides
+whether it replaces the current model; the limits of that check are estimates. The shipped `model_booms` was
+trained with these settings, but also on robot runs that are not in the published dataset; they matter most for
+slow, controlled motion.
 
-Booms acceptance requires an independent test split: prepare with `--test-groups`, and the split
-manifest must declare `independent_test_available` with test chunk rows. Dev still selects the
-training-time checkpoint, while acceptance is evaluated on test and both dev and test metrics are
-recorded in `selection.json`. Without an independent test split, training still saves the candidate
-for inspection but selects the frozen baseline unless `--allow_dev_only_acceptance` is passed to opt
-into dev-based acceptance.
-
-**PPO controller.** No simulator is launched: the frozen actuator MLPs are the plant, and 4096
-environments run as batched Torch on the GPU. With no options, `train_controller.py` trains with the
-exact settings of `models/controller` (about 45 minutes on a laptop GPU):
+**Controller.** No simulator is launched: the actuator MLP is the plant, in batched Torch on the GPU.
 
 ```bash
-uv run --project ../.. python train_controller.py --run_name my_controller
+uv run --project ../.. python train_controller.py --name my_controller
 ```
 
-Design choices that matter on the real machine:
+With `--set seed=44` this is how the packaged controller was trained, in 33 minutes on an RTX 5080 that
+ran two more trainings at the time. Any setting can be changed, for example
+`--set policy_hz=50 travel_cost=0.1 disturbances.valve_delay_s=0.06`; policy rates up to 100 Hz work.
+What matters:
 
-- **Smooth valves.** CAPS action smoothness (Mysore et al. 2021) in the PPO loss, plus an L1 + L2 penalty on
-  valve change per policy step, keeps valve travel low. Without them the policy dithers around the
-  deadband and drives the actuator model far outside its data.
-- **Two plants, hidden perturbations.** Half the environments run `model_booms`, half `model_booms_v5`, and
-  each episode draws a valve gain (±10 %), offset (±0.02), 0–20 ms delays and sensor noise. The critic
-  sees them; the policy does not.
-- **Pivot tracking.** The policy tracks the bucket pivot, so bucket rotation does not disturb the linear
-  motion; requests and errors are still at the bucket edge.
-- **Position loop outside the policy.** Draw and circle modes command `v_ref + kp·(x_ref − x)` with
-  `kp = 3`, as in Egli & Hutter (RA-L 2022).
+- **Gradients through the plant.** The MLP is differentiable, so the reward is differentiated through it
+  (SHAC, Xu et al. 2022) instead of estimated from trials. `--method ppo` trains with RSL-RL's PPO, which
+  ended up with more uneven motion.
+- **Reward.** Even edge speed first, then position and bucket angle, with small costs on valve travel. There is no
+  curriculum: growing the costs in gradually made no difference.
+- **Noise across the deadband.** A nearly closed valve moves nothing, so its gradient is zero there. Noise on the
+  valve commands makes the edge of the deadband visible; it fades out during training.
+- **Disturbances.** Every episode draws valve gains and offsets, joint speeds, delays and sensor errors. Random kicks
+  stand for the motion the MLP cannot predict. Their size is set so that the previous controller moves as unevenly on
+  a simulated circle as it did on the real machine.
+- **No fixed deadbands or speeds.** All speeds and error scales follow from the full-valve joint speeds of the MLP.
 
 ## Repository layout
 
-- `run_controller.py`: draw, circle and benchmark demo.
-- `train_controller.py`, `hydraulic_controller/`: PPO environment, CAPS, plant, kinematics, policy loading.
+- `run_controller.py`: draw and circle demo, benchmark.
+- `train_controller.py`, `hydraulic_controller/`: training environment, plant, kinematics, policy, benchmark.
 - `training/`: dataset split (`prepare.py`) and the actuator MLP trainers.
 - `actuators/`: MLP inference (`HydraulicActuatorNet`), NumPy and PyTorch only.
 - `assets/`: self-contained excavator USDs.
 - `tests/`: `uv run --project ../.. python -m pytest`.
 
-Everything here is free-space motion in simulation; digging and contact forces are not modelled.
+Everything here is free-space motion; digging and contact forces are not modelled.
 Development checks use `uvx pre-commit run --all-files`. License: [Apache-2.0](LICENSE). Files carrying an
 Isaac Lab `SPDX-License-Identifier: BSD-3-Clause` header keep that license.
