@@ -11,8 +11,8 @@ zero-padded before index 0. Target: the next rate minus the current one. Heading
 so the model is the same at every slew angle. Gyro rates are read from each recording's IMU file
 in the dataset root recorded by the prepared split manifest.
 
-    uv run --project ../.. python -m training.prepare --out runs/booms
-    uv run --project ../.. python -m training.train_slew --prepared runs/booms --out runs/slew
+    uv run --project ../.. python -m training.prepare --out runs/slew_data --dev-groups robot:1797853211300375-872133
+    uv run --project ../.. python -m training.train_slew --prepared runs/slew_data --out runs/slew
 
 Checkpoints (the calibrated post-regression model at step 0, every ``--eval_every`` fine-tuning
 steps, and the final step) are scored on the dev 10 s free-run path error and rest drift. Selection
@@ -551,7 +551,7 @@ def _positive_int(value):
 
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--prepared", type=Path, default=ROOT / "runs/booms")
+    p.add_argument("--prepared", type=Path, default=ROOT / "runs/slew_data")
     p.add_argument("--dataset", type=Path, default=None, help="Override IMU dataset root from the manifest")
     p.add_argument("--out", type=Path, default=ROOT / "runs/slew")
     p.add_argument("--hidden", type=int, nargs="+", default=[64, 64])

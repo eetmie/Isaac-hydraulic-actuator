@@ -87,6 +87,9 @@ uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --rep
 
 uv run --project ../.. python -m training.prepare --out runs/booms
 uv run --project ../.. python -m training.train_booms train --out runs/booms
+
+# The slew model needs a recording that slews to pick its checkpoint
+uv run --project ../.. python -m training.prepare --out runs/slew_data --dev-groups robot:1797853211300375-872133
 uv run --project ../.. python -m training.train_slew --out runs/slew
 ```
 
