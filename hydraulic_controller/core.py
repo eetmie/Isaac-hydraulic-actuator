@@ -157,8 +157,11 @@ class HydraulicPlant:
             "soil_left": torch.where(new, seconds, s["soil_left"]) - DT,
         }
 
-    def tick(self, s: dict[str, torch.Tensor], u: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Advance 0.01 s with valve commands u [N, 3]. ``failed`` latches end stops and non-finite predictions."""
+    def tick(self, s: dict[str, torch.Tensor], u: torch.Tensor, kept: torch.Tensor | None = None):
+        """Advance 0.01 s with valve commands u [N, 3]. ``failed`` latches end stops and non-finite predictions.
+
+        ``kept`` [N, 3] is the share of its free speed that each joint keeps under a simulated load.
+        """
         rows = torch.arange(len(u), device=u.device)
         commands = push(s["command_history"], u)
         valves = (s["valve_gain"] * commands[rows, s["valve_delay"]] + s["valve_offset"]).clamp(-1, 1)
@@ -175,8 +178,9 @@ class HydraulicPlant:
         speed = s["joint_speed"]
         if "soil" in s:
             s = s | self._dig(s, v_model)
-            slowed = torch.where(v_model[:, :3].detach().sign() == s["soil_side"], s["soil"], 1.0)
-            speed = speed * torch.nn.functional.pad(slowed, (0, 1), value=1.0)
+            kept = torch.where(v_model[:, :3].detach().sign() == s["soil_side"], s["soil"], 1.0)
+        if kept is not None:
+            speed = speed * torch.nn.functional.pad(kept, (0, 1), value=1.0)
         free = s["q"] + DT * v_model * speed
         q = torch.minimum(torch.maximum(free, self.kin.limits[:, 0]), self.kin.limits[:, 1])
         v_model = torch.where(q == free, v_model, 0.0)
