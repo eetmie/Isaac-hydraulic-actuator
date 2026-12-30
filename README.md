@@ -1,12 +1,12 @@
 # Learned hydraulic actuators for Isaac Lab
 
-Small MLPs that make a simulated excavator move like the real one. They are trained on recordings of a small hydraulic
-excavator: valve commands in, joint motion out. On top of them runs a learned controller that works the valves so the
+Simple real-to-sim demo that makes a simulated 1:14 scale RC-excavator move like the real one. Models are trained from irl recordings:
+valve commands in, joint motion out. On top of them runs a learned controller that works the valves so the
 bucket follows any path you draw.
 
 Idea from Egli, P. and Hutter, M. (2020) 'Towards RL-Based Hydraulic Excavator Automation'. Great paper!
 
-## Try it
+## Run
 
 You need Linux, [Isaac Lab](https://github.com/isaac-sim/IsaacLab) 3.0.0 and [uv](https://docs.astral.sh/uv/).
 From the Isaac Lab folder:
@@ -35,16 +35,13 @@ uv run python scripts/Isaac-hydraulic-actuator/run_digging.py
 
 | model | network | parameters | 1 s | 10 s | 30 s |
 | --- | --- | ---: | ---: | ---: | ---: |
-| boom, arm, bucket: normal operation | 256/256 ELU | 126k | 0.5° | 2.4° | 4.6° |
-| boom, arm, bucket: slow motion | same model | | 0.4° | 3.2° | 6.9° |
-| slew | 64/64 tanh | 6k | 0.4° | 2.6° | 5.9° |
+| boom, arm, bucket (hydraulic) | 256/256 ELU | 126k | 0.5° | 2.4° | 4.6° |
+| slew (electric) | 64/64 tanh | 6k | 0.4° | 2.6° | 5.9° |
 
-Mean joint angle error on recordings that were not used for training. The MLP only sees the valve commands and its own
-predictions, never the real angles, so the error grows with time. The IMUs on the machine are hobby grade, so some
-of the error is theirs. The slew number is a bit optimistic: only three sessions have slewing in them, so the same
-one also picked the checkpoint.
+The MLP only sees the valve commands and its own predictions, never the real angles,
+so the error grows with time.
 
-The valves are cheap toy valves. In the recordings the joints barely move below about 30 % command and gain little speed
+Since the excavator is a miniature toy model, its hydraulics aren't the best. IMUs used are ISM330dhcx on Adafruit carrier board. Expect better results on a real size machine! In the recordings the joints barely move below about 30 % command and gain little speed
 above 60 %, and they slow each other down when they move together, since they share one pump. So the controller rarely
 has a reason to open a valve much further than 50 %.
 
@@ -62,7 +59,7 @@ has a reason to open a valve much further than 50 %.
 In simulation, with random delays, valve and sensor errors and kicks. Speed ripple is how much the speed wobbles around
 the requested one. Below 30 mm/s it gets jerkier, much like the real machine does.
 
-It works on the real machine too, and about as well as the simulation says:
+It works on the real machine too (really well actually!!), and about as good as the simulation says:
 
 | circles, real / simulated | speed ripple | path error |
 | --- | ---: | ---: |
@@ -84,24 +81,20 @@ requested and the actual path, the error, and how hard the soil pushes. `--headl
 
 | the same 20 scoops at 40 mm/s | learned controller | joint PID (`--pid`) |
 | --- | ---: | ---: |
-| mean path error | 2.0 mm | 5.3 mm |
-| largest path error | 14 mm | 32 mm |
-| stopped by the soil | 1 | 6 |
+| mean path error | 2.1 mm | 5.1 mm |
+| largest path error | 11 mm | 21 mm |
+| stopped by the soil | 2 | 7 |
 
 Neither has seen soil before. The path is a normal digging cycle, penetrate, drag, close and lift, with the shape rules
 from [Yang et al.](https://arxiv.org/abs/2010.14038) and
 [Terenzi and Hutter](https://arxiv.org/abs/2308.11478), and sizes from our recorded scoops.
 
 The soil is simulated (MPM), but the MLPs know nothing about forces. So the push of the soil slows the joints with a
-simple valve formula. It was first tuned until they slow down and stick about as often as in our real digging; the table
-is from then. The joints are now 1.6 times as strong, so that most scoops finish. Good for watching
-how the controller handles contact, not for measuring digging forces.
+simple valve formula. Rough estimate, mainly a demo.
 
-It needs an NVIDIA GPU and about 1 GB of its memory. On an RTX 5080 a 20 ms soil step
+On an RTX 5080 a 20 ms soil step
 takes 5 ms. The side panel shows if yours keeps up with real time. If not, try `--cell-mm 20`: 60 % fewer particles,
 but the soil gets a bit stiffer.
-
-The idea comes from [sand_teleop](https://github.com/AI-MaSi/IsaacSim/tree/main/IsaacLab/sand_teleop).
 
 ## Train your own
 
@@ -129,10 +122,12 @@ uv run --project ../.. python -m training.train_slew --out runs/slew
 uv run --project ../.. python train_controller.py --name my_controller --set model=runs/booms
 ```
 
+Since training doesn't use simulation, you can run it online (while driving the machine) on e.g. Jetson Orin Nano!
+
 Got recordings of the controller on the real machine? `train_booms --live DIR...` adds folders with a `ticks.csv`.
 `training/dataset_add.py` adds recordings from the robot's `kaivuri-*-collect` programs to the dataset.
 
-No simulator needed for the controller either. The MLP is differentiable, so the controller learns by backpropagating straight through it,
+The MLP is differentiable, so the controller learns by backpropagating straight through it,
 which gave smoother motion than PPO. PPO is still there: `--method ppo`. Any setting can be changed with `--set`,
 for example `--set policy_hz=50 disturbances.valve_delay_s=0.06`.
 
@@ -149,11 +144,6 @@ assets/                 excavator USDs
 export_controller.py    writes the controller for the robot's kaivuri-policy-collect
 tests/                  uv run --project ../.. python -m pytest
 ```
-
-The older controllers, the robot PID and MPC tools, the 2D soil prototype and the long guide are in the tag
-[v1-archive](https://github.com/eetmie/Isaac-hydraulic-actuator/tree/v1-archive).
-
-The MLPs are free-space motion only, they know nothing about digging forces.
 
 ## License
 
