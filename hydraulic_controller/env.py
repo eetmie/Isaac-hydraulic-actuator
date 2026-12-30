@@ -209,6 +209,7 @@ class HydraulicEnv(VecEnv):
             s["valve_offset"],
             s["kick"],
             s["joint_speed"][:, :3] - 1,
+            *((s["soil"] - 1, s["soil_side"]) if "soil" in s else ()),
         )
         s = s | {"removed": removed}
         return s, TensorDict(
