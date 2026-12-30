@@ -21,8 +21,6 @@ The first run downloads Isaac Sim, about 20 GB.
 
 ![A drawn path in the sketch window, and the bucket following it in Isaac Sim](media/draw.png)
 
-[Video of the draw demo](media/draw.mp4)
-
 Or let it dig. This one runs in Newton, no Isaac Sim needed:
 
 ```bash
