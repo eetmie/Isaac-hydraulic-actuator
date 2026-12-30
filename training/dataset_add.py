@@ -149,8 +149,6 @@ def training_chunks(d, valid, q, v, commands, raw_ids):
                     q=q[take],
                     v=v[take],
                     u=commands[take, 1:].astype(np.float32),
-                    target_q=q[take],
-                    target_v=v[take],
                     u_rotate=commands[take, 0].astype(np.float32),
                     source_control_row=take,
                     source_raw_row=raw_ids[take],
@@ -193,7 +191,11 @@ def process(manifest, stage, drive, pump_recorded, robot_dir, source_folder=None
     ).any(axis=(1, 2))
     frozen = frozen_mask(t, g, a)
     raw_valid = ~clipping & ~frozen & ~missing
-    raw = column_arrays(r)
+    # The canonical arrays below hold these columns.
+    copied = [
+        f"imu_{x}_{c}" for x in ROLES for c in "qw qx qy qz gx_dps gy_dps gz_dps ax_g ay_g az_g".split()
+    ]
+    raw = column_arrays(r.drop(columns=copied))
     raw.update(
         device_ts_us_unwrapped=t.astype(np.uint64),
         canonical_quat_wxyz=q,
@@ -214,7 +216,8 @@ def process(manifest, stage, drive, pump_recorded, robot_dir, source_folder=None
     valid &= np.isfinite(availability) & (availability >= 0) & (availability <= MAX_AGE)
     td = d.copy()
     td["state_age_s"] = np.maximum(d.state_age_s.to_numpy(), availability)
-    control = column_arrays(d)
+    copied = [f"imu_{c}_{x}" for x in ROLES for c in "gx gy gz ax ay az".split()]  # in imu.npz
+    control = column_arrays(d.drop(columns=copied))
     control.update(
         canonical_q=cq,
         canonical_v=cv,
@@ -305,11 +308,8 @@ def validate(root):
         assert all(np.isfinite(x).all() for x in (quat, gyro, accel))
         peak = max(peak, float(np.abs(gyro).max()))
         assert np.max(np.abs(np.linalg.norm(quat, axis=-1) - 1)) < 0.002
-        oq = np.stack([np.stack([raw[f"imu_{x}_q{c}"] for c in "wxyz"], -1) for x in manifest["roles"]], 1)
-        og = np.stack([np.stack([raw[f"imu_{x}_g{c}_dps"] for c in "xyz"], -1) for x in manifest["roles"]], 1)
-        assert np.allclose(gyro, og * rec["gyro_scale_applied"], atol=2e-5)
         if rec["fusion"] == "recorded_gen2_preserved":
-            assert np.array_equal(quat, oq.astype(np.float32)) and np.all(raw["fusion_flags"] == 255)
+            assert np.all(raw["fusion_flags"] == 255)
         else:
             assert np.all(raw["fusion_flags"] < 4)
         assert not np.any(raw["valid"] & raw["clipping"])
@@ -321,10 +321,7 @@ def validate(root):
             n, ci, ri = len(t), chunk["source_control_row"], chunk["source_raw_row"]
             assert n >= 300 and np.allclose(np.diff(t), 0.01, atol=1e-9)
             assert chunk["q"].shape == chunk["v"].shape == (n, 4) and chunk["u"].shape == (n, 3)
-            assert all(np.isfinite(chunk[k]).all() for k in ("q", "v", "u", "target_q", "target_v"))
-            assert np.array_equal(chunk["q"], chunk["target_q"]) and np.array_equal(
-                chunk["v"], chunk["target_v"]
-            )
+            assert all(np.isfinite(chunk[k]).all() for k in ("q", "v", "u"))
             assert np.all(control["valid"][ci]) and np.all(raw["valid"][ri]) and not np.any(raw["frozen"][ri])
             if rec["generation"] == "robot_gen2":
                 if rec.get("pump_state_recorded", True):
@@ -374,14 +371,12 @@ def validate(root):
         checks=[
             "Every output SHA-256",
             "Complete finite synchronized raw channels",
-            "V1 gyro unit correction",
-            "Robot fused quaternions preserved",
             "100 Hz contiguous training clocks",
             "No future command hold",
             "Fresh state and command availability",
             "Recorded-packet identity",
             "No unsettled or saturation-flagged training samples",
-            "Unsmooth same-packet relative gyro velocity targets",
+            "Unsmooth same-packet relative gyro velocities",
         ],
     )
 

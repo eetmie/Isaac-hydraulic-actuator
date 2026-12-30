@@ -106,7 +106,7 @@ The idea comes from [sand_teleop](https://github.com/AI-MaSi/IsaacSim/tree/main/
 Everything here was trained with these commands on the public
 [dataset](https://huggingface.co/datasets/eetmie/excavator-hydraulic-actuator). Run them from this repo's folder.
 
-**1. Get the data**, about 300 MB:
+**1. Get the data**, about 180 MB:
 
 ```bash
 uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --repo-type dataset \
