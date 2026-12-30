@@ -157,7 +157,27 @@ def training_chunks(d, valid, q, v, commands, raw_ids):
                 )
 
 
-def process(manifest, stage, drive, pump_recorded, robot_dir, source_folder=None):
+def public_session(session):
+    """The session log without local paths, device ids, serial numbers and the text of the robot's code."""
+    session = json.loads(json.dumps(session))
+    options = session["options"]
+    for key in ("serial", "gamepad"):
+        options.pop(key, None)
+    for key in ("profile", "settings"):
+        if key in options:
+            options[key] = Path(options[key]).name
+    for name, file in session["files"].items():
+        if Path(name).suffix != ".yaml":
+            file.pop("content", None)  # source_revision and sha256 still identify it
+        elif "content" in file:
+            text = re.sub(r"\bserial: *\"?\w+\"?, *", "", file["content"])
+            if text != file["content"]:
+                file["content"] = text
+                del file["sha256"]
+    return session
+
+
+def process(manifest, stage, drive, pump_recorded, source_folder=None):
     """One native strip -> recordings/<id>/{imu,control}.npz, chunks and sidecars (robot_gen2 path)."""
     native = native_manifest(drive, required=True)
     assert native["complete"] and not native["dry_pwm"] and not native["dropped"]
@@ -234,15 +254,16 @@ def process(manifest, stage, drive, pump_recorded, robot_dir, source_folder=None
         paths.append(str(dst.relative_to(stage)))
         used += len(chunk["t"])
     sidecars = [f"session_{rec_id}.json", f"excitation_{rec_id}.json", *native.get("attachments", {})]
-    for name in sidecars:
+    write_json(folder / sidecars[0], public_session(json.loads((drive.parent / sidecars[0]).read_text())))
+    for name in sidecars[1:]:
         shutil.copy2(drive.parent / name, folder / name)
     fusion = manifest["fusion_target"]
     rec = dict(
         id=rec_id,
         generation="robot_gen2",
-        source_folder=source_folder or f"robot_{Path(robot_dir).name}",
-        input_drive=f"pikkumasi2tb:{robot_dir}/{drive.name}",
-        input_raw=f"pikkumasi2tb:{robot_dir}/{raw_path.name}",
+        source_folder=source_folder or f"robot_{drive.parent.name}",
+        input_drive=drive.name,
+        input_raw=raw_path.name,
         input_sha256={"drive": dh, "raw": rh},
         gyro_scale_applied=1.0,
         validation_named=False,
@@ -425,7 +446,7 @@ def finalize(root, manifest):
     sums.write_text("".join(lines) + f"{sha(root / 'dataset.json')}  dataset.json\n")
 
 
-def add(root, drives, pump_recorded, robot_dir, source_folder=None):
+def add(root, drives, pump_recorded, source_folder=None):
     manifest = json.loads((root / "dataset.json").read_text())
     for name, expected in manifest["output_sha256"].items():
         assert sha(root / name) == expected, f"dataset differs from its manifest: {name}"
@@ -439,7 +460,6 @@ def add(root, drives, pump_recorded, robot_dir, source_folder=None):
             stage,
             drive.resolve(),
             pump_recorded,
-            robot_dir or f"/home/joel/actuator-data/{drive.resolve().parent.name}",
             source_folder,
         )
     finalize(stage, manifest)
@@ -455,14 +475,11 @@ def main():
     a = sub.add_parser("add")
     a.add_argument("logs", type=Path, nargs="+", help="drive_log_*.csv of committed strips")
     a.add_argument("--pump-not-recorded", action="store_true", help="do not gate validity on pump_on")
-    a.add_argument(
-        "--robot-dir", help="source folder on the robot, for provenance (default ~/actuator-data/<folder>)"
-    )
-    a.add_argument("--source-folder", help="manifest source_folder (default robot_<robot folder name>)")
+    a.add_argument("--source-folder", help="manifest source_folder (default robot_<folder name>)")
     sub.add_parser("validate")
     args = p.parse_args()
     if args.cmd == "add":
-        add(args.dataset, args.logs, not args.pump_not_recorded, args.robot_dir, args.source_folder)
+        add(args.dataset, args.logs, not args.pump_not_recorded, args.source_folder)
     else:
         print(json.dumps(validate(args.dataset), indent=2))
 
