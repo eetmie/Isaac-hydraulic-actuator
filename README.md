@@ -19,13 +19,15 @@ uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.p
 Draw a stroke and the bucket edge follows it, the slider sets the speed. `--mode circle` just drives circles.
 The first run downloads Isaac Sim, about 20 GB.
 
+![A drawn path in the sketch window, and the bucket following it in Isaac Sim](media/draw.png)
+
 Or let it dig. This one runs in Newton, no Isaac Sim needed:
 
 ```bash
 uv run python scripts/Isaac-hydraulic-actuator/run_digging.py
 ```
 
-![The excavator scooping loam, with the requested and actual path](media/digging.png)
+![The excavator digging gravel, with the valve commands and the requested and actual path](media/digging.png)
 
 ## How good are the MLPs?
 
