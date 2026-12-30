@@ -21,6 +21,8 @@ The first run downloads Isaac Sim, about 20 GB.
 
 ![A drawn path in the sketch window, and the bucket following it in Isaac Sim](media/draw.png)
 
+[Video of the draw demo](media/draw.mp4)
+
 Or let it dig. This one runs in Newton, no Isaac Sim needed:
 
 ```bash
@@ -79,13 +81,7 @@ uv run python scripts/Isaac-hydraulic-actuator/run_controller.py --mode benchmar
 `run_digging.py` scoops random soil over and over: new soil, new surface, new path every time. The viewer plots the
 requested and the actual path, the error, and how hard the soil pushes. `--headless --scoops 20` just prints the numbers.
 
-| the same 20 scoops at 40 mm/s | learned controller | joint PID (`--pid`) |
-| --- | ---: | ---: |
-| mean path error | 2.1 mm | 5.1 mm |
-| largest path error | 11 mm | 21 mm |
-| stopped by the soil | 2 | 7 |
-
-Neither has seen soil before. The path is a normal digging cycle, penetrate, drag, close and lift, with the shape rules
+The path is a normal digging cycle, penetrate, drag, close and lift, with the shape rules
 from [Yang et al.](https://arxiv.org/abs/2010.14038) and
 [Terenzi and Hutter](https://arxiv.org/abs/2308.11478), and sizes from our recorded scoops.
 
@@ -123,9 +119,6 @@ uv run --project ../.. python train_controller.py --name my_controller --set mod
 ```
 
 Since training doesn't use simulation, you can run it online (while driving the machine) on e.g. Jetson Orin Nano!
-
-Got recordings of the controller on the real machine? `train_booms --live DIR...` adds folders with a `ticks.csv`.
-`training/dataset_add.py` adds recordings from the robot's `kaivuri-*-collect` programs to the dataset.
 
 The MLP is differentiable, so the controller learns by backpropagating straight through it,
 which gave smoother motion than PPO. PPO is still there: `--method ppo`. Any setting can be changed with `--set`,
