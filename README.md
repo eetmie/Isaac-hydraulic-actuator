@@ -155,4 +155,4 @@ The MLPs are free-space motion only, they know nothing about digging forces.
 
 ## License
 
-Code: [Apache-2.0](LICENSE). Files with an Isaac Lab BSD-3-Clause header keep that license.
+Code: [Apache-2.0](LICENSE).

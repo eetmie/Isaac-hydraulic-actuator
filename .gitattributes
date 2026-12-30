@@ -9,5 +9,3 @@
 *.npy binary
 # Frozen model metadata and normalizers must retain their release hashes.
 models/** -text whitespace=cr-at-eol
-# Pinned firmware/vendor evidence must retain its original bytes.
-training/fusion/** -text -whitespace

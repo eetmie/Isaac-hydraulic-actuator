@@ -28,7 +28,6 @@ import numpy as np
 import pandas as pd
 
 from training.drive_logs import native_manifest
-from training.offline_fusion import replay
 
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = ROOT / "dataset/complete_dataset"
@@ -234,13 +233,6 @@ def process(manifest, stage, drive, pump_recorded, robot_dir, source_folder=None
     sidecars = [f"session_{rec_id}.json", f"excitation_{rec_id}.json", *native.get("attachments", {})]
     for name in sidecars:
         shutil.copy2(drive.parent / name, folder / name)
-    # Offline comparison with the maintained audited replay, as recorded for earlier robot strips.
-    replayed, _, _ = replay(t, g, a, original_q, settling_seconds=0)
-    diff = positions(replayed) - positions(original_q)
-    keep = np.zeros(len(t), bool)
-    for lo, hi in zip(cuts[:-1], cuts[1:]):
-        keep[lo:hi] = (t[lo:hi] - t[lo]) >= 30e6
-    error = np.degrees(np.abs(np.arctan2(np.sin(diff), np.cos(diff))))[keep]
     fusion = manifest["fusion_target"]
     rec = dict(
         id=rec_id,
@@ -279,8 +271,6 @@ def process(manifest, stage, drive, pump_recorded, robot_dir, source_folder=None
         native_manifest_complete=True,
         collection_group="robot:" + native["collection_id"],
         pump_state_recorded=pump_recorded,
-        # None: strip shorter than the 30 s replay settle, nothing to compare.
-        offline_vs_recorded_p99_deg=np.percentile(error, 99, axis=0).tolist() if len(error) else None,
     )
     if not pump_recorded:
         rec["pump_note"] = PUMP_NOTE
@@ -385,7 +375,7 @@ def validate(root):
             "Every output SHA-256",
             "Complete finite synchronized raw channels",
             "V1 gyro unit correction",
-            "V2 fused quaternions preserved",
+            "Robot fused quaternions preserved",
             "100 Hz contiguous training clocks",
             "No future command hold",
             "Fresh state and command availability",
