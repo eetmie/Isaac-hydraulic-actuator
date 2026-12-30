@@ -28,8 +28,8 @@ angles use the fixed sensor contract. The weekend default first ran with powered
 control worked. Speed surges at about 1 Hz on the machine and, about half as large, in simulation. The legacy bundle instructions
 below apply to tip policies on the frozen Python stack.
 
-Train an actuator with `training.prepare` and `training.actuator`, then pass its
-run directory to `train_controller_v1.py --actuator-run`. The saved PPO checkpoint
+Train an actuator with `training.train_booms`, then pass its directory to
+`train_controller_v1.py --model`. The saved PPO checkpoint
 contains a contract for the selected actuator, USD geometry, observation layout
 and timing. The loader checks the actuator and USD hashes before inference.
 Use a checkpoint from the new run when either artifact has changed; the packaged

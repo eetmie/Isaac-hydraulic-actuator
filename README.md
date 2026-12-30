@@ -43,7 +43,7 @@ uv run python scripts/Isaac-hydraulic-actuator/run_digging.py
 
 Mean joint angle error on recordings that were not used for training. The MLP only sees the valve commands and its own
 predictions, never the real angles, so the error grows with time. The IMUs on the machine are hobby grade, so some
-of the error is theirs. The slew number is a bit optimistic: only three recordings have slewing in them, so the same
+of the error is theirs. The slew number is a bit optimistic: only three sessions have slewing in them, so the same
 one also picked the checkpoint.
 
 The valves are cheap toy valves. In the recordings the joints barely move below about 30 % command and gain little speed
@@ -121,20 +121,17 @@ uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --rep
 **2. Train the MLPs**, about 15 minutes for the arm and a few for slew on an RTX 5080:
 
 ```bash
-uv run --project ../.. python -m training.prepare --out runs/booms
-uv run --project ../.. python -m training.train_booms train --out runs/booms
-
-uv run --project ../.. python -m training.prepare --out runs/slew_data --dev-groups robot:1797853211300375-872133
+uv run --project ../.. python -m training.train_booms --out runs/booms
 uv run --project ../.. python -m training.train_slew --out runs/slew
 ```
 
 **3. Train the controller**, about half an hour:
 
 ```bash
-uv run --project ../.. python train_controller.py --name my_controller --set model=runs/booms/model
+uv run --project ../.. python train_controller.py --name my_controller --set model=runs/booms
 ```
 
-Got recordings of the controller on the real machine? `prepare --live DIR...` adds folders with a `ticks.csv`.
+Got recordings of the controller on the real machine? `train_booms --live DIR...` adds folders with a `ticks.csv`.
 `training/dataset_add.py` adds recordings from the robot's `kaivuri-*-collect` programs to the dataset.
 
 No simulator needed for the controller either. The MLP is differentiable, so the controller learns by backpropagating straight through it,
@@ -147,7 +144,7 @@ for example `--set policy_hz=50 disturbances.valve_delay_s=0.06`.
 run_controller.py       draw and circle demo, benchmark
 run_digging.py          digging demo
 train_controller.py     controller training, with hydraulic_controller/
-training/               dataset split and MLP training
+training/               MLP training, and tools for adding recordings to the dataset
 actuators/              MLP inference, only needs NumPy and PyTorch
 models/                 the released MLPs and the controller
 assets/                 excavator USDs

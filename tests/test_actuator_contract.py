@@ -66,7 +66,7 @@ def _edit_meta(model_dir: Path, **updates):
     [
         ("target_mode", "target_mode"),
         ("include_q", "include_q"),
-        ("history", "history contract"),
+        ("history", "hist_qdot"),
         ("x_mean", "x_mean"),
         ("x_std", "x_std"),
         ("y_mean", "y_mean"),

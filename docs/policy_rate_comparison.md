@@ -44,24 +44,5 @@ some exceed the 20 mm tip-hold target. Keep 20/20; physical jitter and accuracy
 still need machine measurements. Lines/circles use planned preview; rotations
 use hold-current-command preview.
 
-## Reproduce and inspect
-
-From a `training.freeze_comparison` snapshot, use Isaac Lab's uv environment.
-These commands resume saved plans and skip completed stages:
-
-```powershell
-$runs = Join-Path $HOME 'IsaacTraining/runs'
-uv run --project "$HOME/IsaacLab" python -u -m training.policy_rate_comparison `
-    --base "$runs/policy_rates_20261116/frozen/base" `
-    --out "$runs/policy_rates_20261116/study" --finish_at 2026-11-17T10:00:00+02:00
-uv run --project "$HOME/IsaacLab" python -u -m training.execution_rate_comparison `
-    --source_study "$runs/policy_rates_20261116/study" `
-    --base "$runs/train10_exec_rates_20261117/frozen/base" `
-    --out "$runs/train10_exec_rates_20261117/study"
-```
-
-Each study retains `status.json`, `results.md`, `aggregate.csv`,
-`speed_analysis/results.md`, `rotation_summary.json` and raw 100 Hz traces locally.
-Use `--smoke` with a separate output directory for a small end-to-end check.
-No policy is automatically promoted. See [robot deployment](robot_deployment.md)
-for native integration requirements.
+The scripts of both studies are in Git history: `training/policy_rate_comparison.py` and
+`training/execution_rate_comparison.py` at commit 81f3834.

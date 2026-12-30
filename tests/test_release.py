@@ -1,6 +1,5 @@
 """Check the distributed models and demo defaults without local training data."""
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -58,29 +57,6 @@ REQUIRED_META_KEYS = {
     "simulation_joint_names",
 }
 REQUIRED_MODEL_KEYS = {"hidden", "activation", "in_dim", "out_dim", "target"}
-
-
-@pytest.mark.parametrize("name", ["model_booms", "model_slew"])
-def test_release_hashes(name):
-    folder = ROOT / "models" / name
-    manifest = json.loads((folder / "release_manifest.json").read_text())
-    for filename, expected in manifest["files"].items():
-        assert hashlib.sha256((folder / filename).read_bytes()).hexdigest() == expected
-
-
-@pytest.mark.parametrize("name", ["model_booms", "model_slew"])
-def test_release_manifest_is_complete_without_self_hash(name):
-    folder = ROOT / "models" / name
-    manifest = json.loads((folder / "release_manifest.json").read_text())
-    # The booms model also lists the poses it has data for, which controllers train from.
-    expected_files = ACTUATOR_MODEL_FILES | ({"poses.npy"} if name == "model_booms" else set())
-    assert set(manifest["files"]) == expected_files
-    assert "release_manifest.json" not in manifest["files"]
-    assert {path.name for path in folder.iterdir()} == expected_files | {"release_manifest.json"}
-    manifest_hash = hashlib.sha256((folder / "release_manifest.json").read_bytes()).hexdigest()
-    assert manifest_hash not in manifest["files"].values()
-    for filename, expected in manifest["files"].items():
-        assert expected == hashlib.sha256((folder / filename).read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize("name", ["model_booms", "model_slew"])

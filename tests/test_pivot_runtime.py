@@ -93,19 +93,6 @@ def test_legacy_export_refuses_pivot_before_writing_a_misinterpreted_bundle(poli
     assert not (tmp_path / "bundle").exists()
 
 
-def test_historical_checkpoint_without_tracking_field_remains_tip_tracking(tmp_path):
-    from training.overnight import reference_controller
-
-    # The archived controller pins an older USD. Recover that exact asset instead of bypassing its hash check.
-    legacy = ControllerPolicy(reference_controller(tmp_path))
-    assert "tracked_point" not in legacy.contract and legacy.tracked_point == "tip"
-    kin = ExcavatorKinematics(legacy.asset_path)
-    q, request = torch.tensor([HOME]), torch.tensor([[0.01, 0.0, 0.1]])
-    torch.testing.assert_close(legacy.to_tracking_twist(kin, q, request), request)
-    action = legacy(torch.zeros(1, legacy.contract["observation_dim"]))
-    assert action.shape == (1, 3) and torch.isfinite(action).all()
-
-
 def test_native_bundle_carries_the_actor_and_replays_on_the_robot_runtime(policy, tmp_path):
     import sys
 

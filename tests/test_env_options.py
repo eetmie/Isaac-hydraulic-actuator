@@ -30,7 +30,6 @@ def models(tmp_path_factory):
     first_weight = next(key for key, value in state.items() if value.ndim == 2)
     state[first_weight] = state[first_weight] * 1.02
     torch.save(state, alternate / "mlp_state_dict.pt")
-    (alternate / "release_manifest.json").unlink()
     return DEFAULT_MODEL, alternate
 
 

@@ -4,9 +4,8 @@ kaivuriprokkis writes the same pair from operator recordings (simple_drive.py)
 and controller runs (learned_control/run_circle.py). Run as
 ``python -m training.drive_logs prepare --split train --out runs/<name> --logs drive_log_*.csv``.
 Each continuous usable stretch becomes ``<out>/data/<split>/<log stem>_NNN.npz``.
-Review and add these recordings to the canonical complete corpus before preparing
-frozen training splits with ``training.prepare``. Staging manifests are
-not accepted directly by the trainer. Arrays follow its sensor contract:
+Add recordings to the dataset with ``training.dataset_add``; the trainers do not read these
+chunks directly. Arrays follow the sensor contract:
 
     t          uniform 100 Hz ticks on the drive log's clock [s]
     q          joint angles and carriage pitch from the last IMU frame at each tick [rad]

@@ -15,7 +15,7 @@ Torch on the GPU with no simulator (~75k steps/s with 4096 environments; a
 1,500-iteration run takes about half an hour). From the Isaac Lab root:
 
 ```bash
-uv run python scripts/Isaac-hydraulic-actuator/train_controller_v1.py --actuator-run scripts/Isaac-hydraulic-actuator/runs/actuator --run_name my_run
+uv run python scripts/Isaac-hydraulic-actuator/train_controller_v1.py --run_name my_run
 ```
 
 Design choices, and the measurement behind each:
@@ -238,66 +238,30 @@ one position, one velocity and one valve channel.
 
 ## Dataset → actuator MLP → PPO
 
-There is one local corpus: `dataset/complete_dataset`. It contains **33 unique
-recordings**, 317.7 recorded minutes and **292.9 usable training minutes** in 168
-contiguous 100 Hz chunks. September orientations are rebuilt with the robot's
-current fusion settings (gain 0.5, rejection 5°, recovery 2 seconds); matching
-October orientations are retained. Velocity targets remain unsmoothed raw gyro.
-Historical recording labels live in provenance, not separate training pipelines.
-See [the fusion audit](offline_fusion_audit.md).
-
-The corpus is public on Hugging Face as
+The recordings are on Hugging Face:
 [eetmie/excavator-hydraulic-actuator](https://huggingface.co/datasets/eetmie/excavator-hydraulic-actuator).
-Training needs only the manifest and chunks (about 120 MB):
+Download them and train the MLPs as in the [README](../README.md#train-your-own). `training/data.py` loads the
+chunks. Whole collection groups, which are driving sessions, are held out: one to pick the checkpoint and, for the
+arm, one normal and one slow session to test it. `--dev` and `--test` choose others.
+
+The MLPs predict velocity increments from position, measured gyro history and valve history. `--model` continues
+from an existing model, `--evaluate` only scores one. A model directory can go straight to the PPO trainer; the
+contract saved with the policy pins the model and the USD:
 
 ```bash
-uvx --from huggingface_hub hf download eetmie/excavator-hydraulic-actuator --type dataset \
-    --include dataset.json --include "training/*" --local-dir dataset/complete_dataset
+uv run --project ../.. python train_controller_v1.py --model runs/booms --run_name controller --set gyro_observations=true
 ```
 
-To train overnight on another machine, see [overnight training](overnight_training.md).
-
-From the actuator project directory, use the Isaac Lab environment:
-
-```bash
-cd scripts/Isaac-hydraulic-actuator
-uv run --project ../.. python -m training.prepare --out runs/actuator
-uv run --project ../.. python -m training.actuator train --out runs/actuator --scratch
-uv run --project ../.. python -m training.actuator evaluate --out runs/actuator --split development
-uv run --project ../.. python train_controller_v1.py --actuator-run runs/actuator --run_name controller --set gyro_observations=true
-```
-
-Preparation validates hashes and keeps each collection group in one split. The
-held-out development group defaults to the September 9 collection.
-Use `--dev-groups` and `--test-groups` to reserve other complete collection groups
-before training; the default has no independent test set. Each run freezes its
-split, so use a fresh output directory to change it.
-
-MLP training predicts velocity increments from position, measured gyro history
-and valve history. `--scratch` fits fresh normalization statistics and starts
-from random weights; omit it to fine-tune `models/actuator`. Development rollouts,
-closed-valve drift and stopping checks select between the candidate and the
-baseline. `runs/actuator/selection.json` records the selected artifact, its
-fingerprint and the dataset/split hashes. The historical baseline may have seen
-these recordings, so its metrics are not an independent held-out result.
-
-PPO's `--actuator-run` reads that selection and verifies the selected model's
-fingerprint before training. Its saved contract records the actuator, current
-USD, sensor layout and MLP dataset/split provenance. It uses the selected model,
-which can be the baseline if the candidate fails acceptance. For an explicit
-artifact instead, use `train_controller_v1.py --model PATH`.
 PPO checkpoints are saved under `logs/rsl_rl/hydraulic_controller_v1/<time>_<run>/`.
 Pass a resulting `model_<iteration>.pt` to `run_controller_v1.py --checkpoint` for
 playback. Training a new model does not overwrite the packaged baselines.
 
-The corpus is already processed. To check or rerun fusion from canonical raw IMUs:
+The dataset is already processed. To check or rerun the IMU fusion:
 
 ```bash
 uv run --project ../.. python -m training.offline_fusion audit
 uv run --project ../.. python -m training.offline_fusion replay INPUT_IMU.npz OUTPUT_IMU.npz
 ```
 
-The tool needs a host C compiler. See the audit for input units and the limits of
-replaying 200 Hz recordings from the 416 Hz firmware. Raw inputs, recording
-provenance, corpus validation and checksums stay with the dataset. Dataset files,
-run outputs and retired release archives are local and ignored by Git.
+The tool needs a host C compiler. See [the audit](offline_fusion_audit.md) for input units and the limits of
+replaying 200 Hz recordings from the 416 Hz firmware.

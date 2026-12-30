@@ -1,33 +1,9 @@
-"""Rate comparisons preserve physical-time settings and measure smoothness without hold-sample bias."""
-
-from pathlib import Path
+"""Smoothness is measured in physical units and without hold-sample bias."""
 
 import pytest
 import torch
-import yaml
 
 from hydraulic_controller_v1.smoothness import metrics
-from training.policy_rate_comparison import RATES, matched_iterations, rate_settings
-
-
-def test_rate_recipes_preserve_physical_time_and_integrated_valve_rate_cost():
-    source = yaml.safe_load(
-        (Path(__file__).resolve().parents[1] / "models/controller_pivot/params/env.yaml").read_text()
-    )
-    for hz in RATES:
-        config = rate_settings(source, hz)
-        assert config["lookahead_steps"] / hz == pytest.approx(0.2)
-        assert config["curriculum_steps"] / hz == pytest.approx(360)
-        assert config["motion_pool_refresh_steps"] / hz == pytest.approx(6)
-        assert config["action_rate_l2"] / hz == pytest.approx(0.05)
-        assert config["action_rate_l1"] == source["action_rate_l1"]
-        assert config["gyro_observations"] and config["motion_start_prob"] == 0.3
-    rates = {10: 1.0, 20: 1.3, 50: 1.7, 100: 2.5}
-    count = matched_iterations(12 * 3600, rates, [42, 43, 44])
-    assert count >= 500 and count % 100 == 0
-    assert count * sum(rates.values()) * 3 <= 12 * 3600 * 0.9
-    with pytest.raises(ValueError, match="Not enough time"):
-        matched_iterations(60, rates, [42, 43, 44])
 
 
 def test_smoothness_measures_physical_acceleration_and_actual_valve_steps():
