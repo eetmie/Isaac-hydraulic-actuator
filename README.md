@@ -4,9 +4,6 @@ Small MLPs that make a simulated excavator move like the real one. They are trai
 excavator: valve commands in, joint motion out. On top of them runs a learned controller that works the valves so the
 bucket follows any path you draw.
 
-This is the development branch. For just the demo, see [main](https://github.com/eetmie/Isaac-hydraulic-actuator).
-The models are the same.
-
 Idea from Egli, P. and Hutter, M. (2020) 'Towards RL-Based Hydraulic Excavator Automation'. Great paper!
 
 ## Try it
@@ -16,7 +13,6 @@ From the Isaac Lab folder:
 
 ```bash
 git clone https://github.com/eetmie/Isaac-hydraulic-actuator scripts/Isaac-hydraulic-actuator
-git -C scripts/Isaac-hydraulic-actuator checkout dev
 uv run --extra isaacsim python scripts/Isaac-hydraulic-actuator/run_controller.py --mode draw
 ```
 
@@ -152,18 +148,8 @@ export_controller.py    writes the controller for the robot's kaivuri-policy-col
 tests/                  uv run --project ../.. python -m pytest
 ```
 
-The older stuff still works, but uses the previous controllers (`hydraulic_controller_v1/`):
-
-```
-run_controller_v1.py, train_controller_v1.py   the old PPO controllers
-export_robot_bundle.py                         robot export for them
-replay_pid.py, tune_pid.py, measure_speeds.py  robot PID
-compare_controllers.py                         PID vs MPC vs MLP
-sim.py                                         gamepad demo
-drive_logs/                                    real robot sessions
-soil2d/                                        2D soil prototype, not coupled yet
-docs/                                          guide.md, robot_deployment.md and plans for load effects
-```
+The older controllers, the robot PID and MPC tools, the 2D soil prototype and the long guide are in the tag
+[v1-archive](https://github.com/eetmie/Isaac-hydraulic-actuator/tree/v1-archive).
 
 The MLPs are free-space motion only, they know nothing about digging forces.
 
